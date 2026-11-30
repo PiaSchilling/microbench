@@ -4,7 +4,7 @@
 // component=GPU/Compute/MFMA
 // description=Sparse matrix-core instructions (v_smfmac, 2:4 structured sparsity in A): one dependent chain per wavefront with constant operands; compute pole of the sparse matrix cores
 // tags=compute-bound;mfma;matrix-core;sparse
-// version=0.1.0
+// version=0.2.0
 // precisions=fp16,bf16,int8,fp8
 // extra_build_flags=
 //
@@ -12,6 +12,7 @@
 // param.duration=required|> 0 (seconds)|Length of the timed loop
 // param.precision=fp16|see precisions|Input type of the sparse MFMA instruction (fp16, bf16, fp8: accumulation in fp32; int8: in int32)
 // param.iters=2000|>= 1|Sparse MFMA instructions per wavefront and launch (as in mfma)
+// param.blocks=auto|auto or 1 ... 1048576|Number of thread blocks (256 threads each); auto = 128 per CU (as mfma), fills the GPU (Level 1). Fewer blocks leave wave slots or whole CUs idle (Level 2 parallelism sweep; 228 = one block per CU on the MI300A)
 //
 // # Expectations (profile mode). To be confirmed with a disassembly (--save-temps).
 // # expect_isa.fp16=v_smfmac_f32_32x32x16_f16
@@ -212,11 +213,25 @@ static bool parse_long(const char* s, long* out) {
     return true;
 }
 
+// --blocks: "auto" (stored as 0) = the Level 1 grid of the benchmark, or a block count
+static const unsigned long long MAX_BLOCKS = 1ULL << 20;
+static bool parse_blocks(const char* s, unsigned long long* out) {
+    if (!strcmp(s, "auto")) { *out = 0; return true; }
+    char* end;
+    errno = 0;
+    if (*s == '-') return false;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (errno || end == s || *end != '\0' || v < 1 || v > MAX_BLOCKS) return false;
+    *out = v;
+    return true;
+}
+
 int main(int argc, char** argv) {
     double duration = 0;
     const char* precision = "fp64";
     long iters = 2000;
-    bool check = false, have_duration = false, have_prec = false, have_iters = false;
+    bool check = false, have_duration = false, have_prec = false, have_iters = false, have_blocks = false;
+    unsigned long long blocks_arg = 0;             // --blocks auto
 
     // ---- arguments (contract section 4) ----
     for (int i = 1; i < argc; ++i) {
@@ -240,6 +255,13 @@ int main(int argc, char** argv) {
             have_iters = true;
             if (!parse_long(val, &iters) || iters < 1 || iters > 1000000000L) {
                 fprintf(stderr, "smfma: --iters must be an integer between 1 and 1000000000 (got '%s')\n", val);
+                return 1;
+            }
+        } else if (!strcmp(key, "--blocks")) {
+            if (have_blocks) { fprintf(stderr, "smfma: --blocks given twice\n"); return 1; }
+            have_blocks = true;
+            if (!parse_blocks(val, &blocks_arg)) {
+                fprintf(stderr, "smfma: --blocks must be auto or an integer between 1 and 1048576 (got '%s')\n", val);
                 return 1;
             }
         } else {
@@ -266,7 +288,7 @@ int main(int argc, char** argv) {
              (unsigned)prop.pciDomainID, (unsigned)prop.pciBusID, (unsigned)prop.pciDeviceID);
 
     const unsigned cus = (unsigned)prop.multiProcessorCount;
-    const unsigned blocks = BLOCKS_PER_CU * cus;
+    const unsigned blocks = blocks_arg ? (unsigned)blocks_arg : BLOCKS_PER_CU * cus;
     fprintf(stderr, "smfma: device %s (%s), precision=%s (%s), blocks=%u threads=%d iters=%ld\n",
             prop.name, pci, precision, type->instruction, blocks, WORKGROUP_SIZE, iters);
 

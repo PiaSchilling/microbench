@@ -22,6 +22,31 @@ benchmarks is described in `docs/benchmark_contract.md`.
 | [shared_read_rocprof](#shared_read_rocprof) | ref | LDS | reference only: rocprof-compute LDS kernel, for comparison with shared_read |
 | [gemm](#gemm) | 2 | VALU, LDS, memory | load shifted between memory and compute via K |
 
+## Parallelism: `--blocks` (Level 2 sweep)
+
+All Level 1 benchmarks except `chase` accept `--blocks <n>`, the number of thread blocks of 256
+threads. Without the option (or with `--blocks auto`) every benchmark runs its Level 1 grid, which
+fills the GPU: `fma` 8 blocks per CU (8 × 256 threads = 32 wavefronts per CU, all wave slots
+resident), all others 128 blocks per CU (as in rocprof-compute; only 8 are resident at a time, the
+rest queue). On the MI300A (228 CUs) that is 1824 and 29 184 blocks.
+
+Fewer blocks lower the utilisation of the unit the kernel loads, in two ranges:
+
+- **At least one block per CU** (≥ 228 blocks): every CU works, but with fewer wavefronts to switch
+  between while one waits (for an instruction result or for memory). Units with a short latency
+  (VALU, L1) stay busy longer than units with a long latency (HBM: about 400 ns, many requests must
+  be in flight for the full bandwidth).
+- **Fewer than one block per CU** (< 228 blocks): whole CUs are idle; the active ones work as in
+  the Level 1 run. 114 blocks = half, 57 = a quarter of the GPU.
+
+The work per thread stays the same (fma, mfma, smfma, cached_read, shared_read: operations or
+iterations per thread; copy and write in the cache runs: about 16 per thread), except for the
+large buffers: read, and copy and write above 64 MiB, pass over the whole buffer once per launch,
+so fewer threads do more iterations each. The
+reported values (`a_gflop`, `a_gbyte`) are computed from the actual grid; `e_blocks` in the JSON
+output gives it. Sweep runs in `config/runs.cfg` are named after the Level 1 run with the suffix
+`_b<blocks>` (e.g. `copy_hbm_b228`) and count as Level 2.
+
 ## fma
 
 **Kernel.** Based on Guerreiro et al. (HPCA 2018, `computeKernel.cu`), ported to HIP. Each

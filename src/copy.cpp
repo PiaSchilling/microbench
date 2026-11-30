@@ -4,12 +4,13 @@
 // component=GPU/Memory/Bandwidth
 // description=Copy kernel B[e] = A[e] with 16-byte elements in a grid-stride loop, consecutive addresses per wavefront (coalesced), as the Copy kernel of STREAM (McCalpin) / BabelStream; read + write bandwidth per memory level
 // tags=memory-bound;bandwidth;read-write
-// version=0.5.0
+// version=0.6.0
 // extra_build_flags=
 //
 // # param.<name>=<default>|<valid values>|<effect>
 // param.duration=required|> 0 (seconds)|Length of the timed loop
 // param.working_set_bytes=4294967296|multiple of 32, >= 32768, <= 4294967296|Size of both arrays together (A and B, half each); selects the memory level (L2, LLC, HBM)
+// param.blocks=auto|auto or 1 ... 1048576|Number of thread blocks (256 threads each); auto = 128 per CU, fills the GPU (Level 1). Fewer blocks leave wave slots or whole CUs idle (Level 2 parallelism sweep; 228 = one block per CU on the MI300A)
 //
 // # Expectations (profile mode). To be confirmed with a disassembly (--save-temps).
 // # expect_isa=global_load_dwordx4;global_store_dwordx4
@@ -116,10 +117,24 @@ static bool parse_ull(const char* s, unsigned long long* out) {
     return true;
 }
 
+// --blocks: "auto" (stored as 0) = the Level 1 grid of the benchmark, or a block count
+static const unsigned long long MAX_BLOCKS = 1ULL << 20;
+static bool parse_blocks(const char* s, unsigned long long* out) {
+    if (!strcmp(s, "auto")) { *out = 0; return true; }
+    char* end;
+    errno = 0;
+    if (*s == '-') return false;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (errno || end == s || *end != '\0' || v < 1 || v > MAX_BLOCKS) return false;
+    *out = v;
+    return true;
+}
+
 int main(int argc, char** argv) {
     double duration = 0;
     unsigned long long ws = 4ULL << 30;
-    bool check = false, have_duration = false, have_ws = false;
+    bool check = false, have_duration = false, have_ws = false, have_blocks = false;
+    unsigned long long blocks_arg = 0;             // --blocks auto
 
     // ---- arguments (contract section 4) ----
     for (int i = 1; i < argc; ++i) {
@@ -135,6 +150,9 @@ int main(int argc, char** argv) {
         } else if (!strcmp(key, "--working_set_bytes")) {
             seen = &have_ws;
             valid = parse_ull(val, &ws) && ws >= 32768 && ws <= (1ULL << 32) && ws % (2 * ELEM_BYTES) == 0;
+        } else if (!strcmp(key, "--blocks")) {
+            seen = &have_blocks;
+            valid = parse_blocks(val, &blocks_arg);
         } else {
             fprintf(stderr, "copy: unknown option %s\n", key);
             return 1;
@@ -155,7 +173,7 @@ int main(int argc, char** argv) {
     char pci[32];
     snprintf(pci, sizeof pci, "%04x:%02x:%02x.0",
              (unsigned)prop.pciDomainID, (unsigned)prop.pciBusID, (unsigned)prop.pciDeviceID);
-    const unsigned blocks = BLOCKS_PER_CU * (unsigned)prop.multiProcessorCount;
+    const unsigned blocks = blocks_arg ? (unsigned)blocks_arg : BLOCKS_PER_CU * (unsigned)prop.multiProcessorCount;
     const unsigned long long g = (unsigned long long)blocks * THREADS;
     const unsigned long long n = ws / (2 * ELEM_BYTES);               // elements per array
     // Copies per launch: large working sets every element once; small ones (cache

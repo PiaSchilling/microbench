@@ -4,13 +4,14 @@
 // component=GPU/Memory/LDS
 // description=Independent 16-byte reads from the LDS (ds_read_b128), consecutive addresses per wavefront, no bank conflicts; LDS read bandwidth
 // tags=lds;bandwidth;read-only
-// version=0.2.0
+// version=0.3.0
 // extra_build_flags=
 //
 // # param.<name>=<default>|<valid values>|<effect>
 // param.duration=required|> 0 (seconds)|Length of the timed loop
 // param.iterations=1000|>= 1|Loop iterations per thread and launch (4 reads of 16 B each); controls the launch length
 // param.consume=asm|asm, sum|How the loaded values are used: asm = empty inline asm marks them as used (almost no VALU), sum = summed with v_add3_u32 (VALU about 40 %)
+// param.blocks=auto|auto or 1 ... 1048576|Number of thread blocks (256 threads each); auto = 128 per CU, fills the GPU (Level 1). Fewer blocks leave wave slots or whole CUs idle (Level 2 parallelism sweep; 228 = one block per CU on the MI300A)
 //
 // # Expectations (profile mode). To be confirmed with a disassembly (--save-temps).
 // # expect_isa=ds_read_b128
@@ -167,10 +168,24 @@ static bool parse_ull(const char* s, unsigned long long* out) {
     return true;
 }
 
+// --blocks: "auto" (stored as 0) = the Level 1 grid of the benchmark, or a block count
+static const unsigned long long MAX_BLOCKS = 1ULL << 20;
+static bool parse_blocks(const char* s, unsigned long long* out) {
+    if (!strcmp(s, "auto")) { *out = 0; return true; }
+    char* end;
+    errno = 0;
+    if (*s == '-') return false;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (errno || end == s || *end != '\0' || v < 1 || v > MAX_BLOCKS) return false;
+    *out = v;
+    return true;
+}
+
 int main(int argc, char** argv) {
     double duration = 0;
     unsigned long long iters_arg = 1000;
-    bool check = false, have_duration = false, have_iters = false, have_consume = false;
+    bool check = false, have_duration = false, have_iters = false, have_consume = false, have_blocks = false;
+    unsigned long long blocks_arg = 0;             // --blocks auto
     bool sum = false;                          // --consume asm (default)
 
     // ---- arguments (contract section 4) ----
@@ -191,6 +206,9 @@ int main(int argc, char** argv) {
             seen = &have_consume;
             valid = !strcmp(val, "asm") || !strcmp(val, "sum");
             sum = !strcmp(val, "sum");
+        } else if (!strcmp(key, "--blocks")) {
+            seen = &have_blocks;
+            valid = parse_blocks(val, &blocks_arg);
         } else {
             fprintf(stderr, "shared_read: unknown option %s\n", key);
             return 1;
@@ -213,7 +231,7 @@ int main(int argc, char** argv) {
     snprintf(pci, sizeof pci, "%04x:%02x:%02x.0",
              (unsigned)prop.pciDomainID, (unsigned)prop.pciBusID, (unsigned)prop.pciDeviceID);
     const unsigned cus = (unsigned)prop.multiProcessorCount;
-    const unsigned blocks = BLOCKS_PER_CU * cus;
+    const unsigned blocks = blocks_arg ? (unsigned)blocks_arg : BLOCKS_PER_CU * cus;
     // LDS bytes read per launch: blocks x threads x iterations x 4 reads x 16 B
     const double bytes_per_launch = (double)blocks * THREADS * iters * SLICES * 16.0;
     fprintf(stderr, "shared_read: device %s (%s), consume=%s blocks=%u threads=%d iterations=%d lds_per_block=%d B, %.3f GB per launch\n",

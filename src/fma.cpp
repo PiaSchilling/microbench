@@ -4,7 +4,7 @@
 // component=GPU/Compute/VALU
 // description=Four independent FMA chains per thread with bounded, changing values; compute pole of the design space
 // tags=compute-bound;valu
-// version=0.5.0
+// version=0.6.0
 // precisions=fp64,fp32,fp16,int64,int32,int16,int8
 // extra_build_flags=
 //
@@ -12,6 +12,7 @@
 // param.duration=required|> 0 (seconds)|Length of the timed loop
 // param.ops_per_element=1000000|>= 1|Multiply-adds per chain and thread; controls arithmetic intensity
 // param.precision=fp64|see precisions|Data type of the computation (integers are unsigned)
+// param.blocks=auto|auto or 1 ... 1048576|Number of thread blocks (256 threads each); auto = 8 per CU (8 x 256 threads = 32 wavefronts per CU, all wave slots resident), fills the GPU (Level 1). Fewer blocks leave wave slots or whole CUs idle (Level 2 parallelism sweep; 228 = one block per CU on the MI300A)
 //
 // # Expectations (profile mode). To be confirmed with a disassembly (--save-temps)
 // # before they are enabled: the compiler may emit v_fmac_* instead of v_fma_*.
@@ -52,6 +53,10 @@
 // ---------------------------------------------------------------------------
 
 // Multiply-add a*b+c (with -ffp-contract=fast this becomes an FMA for floats).
+// Level 1 grid: 8 blocks x 256 threads = 32 wavefronts per CU = all wave slots resident
+// (more blocks per CU would only queue, the GPU is already full).
+static const int BLOCKS_PER_CU = 8;
+
 template <typename T>
 __device__ __forceinline__ T mad(T a, T b, T c) { return a * b + c; }
 
@@ -126,7 +131,7 @@ static T make_value(size_t i) {
 }
 
 template <typename T>
-static int run(double duration, long N, const char* precision) {
+static int run(double duration, long N, const char* precision, unsigned long long blocks_arg) {
     constexpr bool is_int = std::is_integral<T>::value;
     const char* op_type = is_int ? "iop" : "flop";
     const char* unit    = is_int ? "GIop/s" : "GFlop/s";
@@ -138,7 +143,7 @@ static int run(double duration, long N, const char* precision) {
              (unsigned)prop.pciDomainID, (unsigned)prop.pciBusID, (unsigned)prop.pciDeviceID);
 
     const int threads = 256;
-    const int blocks = 8 * prop.multiProcessorCount;
+    const int blocks = blocks_arg ? (int)blocks_arg : BLOCKS_PER_CU * prop.multiProcessorCount;
     const size_t total = (size_t)blocks * threads;
     fprintf(stderr, "fma: device %s (%s), precision=%s blocks=%d threads=%d\n",
             prop.name, pci, precision, blocks, threads);
@@ -246,11 +251,25 @@ static bool parse_long(const char* s, long* out) {
     return true;
 }
 
+// --blocks: "auto" (stored as 0) = the Level 1 grid of the benchmark, or a block count
+static const unsigned long long MAX_BLOCKS = 1ULL << 20;
+static bool parse_blocks(const char* s, unsigned long long* out) {
+    if (!strcmp(s, "auto")) { *out = 0; return true; }
+    char* end;
+    errno = 0;
+    if (*s == '-') return false;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (errno || end == s || *end != '\0' || v < 1 || v > MAX_BLOCKS) return false;
+    *out = v;
+    return true;
+}
+
 int main(int argc, char** argv) {
     double duration = 0;
     long N = 1000000;                       // = ops_per_element
     const char* precision = "fp64";
-    bool check = false, have_duration = false, have_ops = false, have_prec = false;
+    bool check = false, have_duration = false, have_ops = false, have_prec = false, have_blocks = false;
+    unsigned long long blocks_arg = 0;             // --blocks auto
 
     for (int i = 1; i < argc; ++i) {
         const char* key = argv[i];
@@ -275,6 +294,13 @@ int main(int argc, char** argv) {
             if (have_prec) { fprintf(stderr, "fma: --precision given twice\n"); return 1; }
             have_prec = true;
             precision = val;
+        } else if (!strcmp(key, "--blocks")) {
+            if (have_blocks) { fprintf(stderr, "fma: --blocks given twice\n"); return 1; }
+            have_blocks = true;
+            if (!parse_blocks(val, &blocks_arg)) {
+                fprintf(stderr, "fma: --blocks must be auto or an integer between 1 and 1048576 (got '%s')\n", val);
+                return 1;
+            }
         } else {
             fprintf(stderr, "fma: unknown option %s\n", key);
             return 1;
@@ -292,11 +318,11 @@ int main(int argc, char** argv) {
 
     if (check) return 0;                    // arguments valid, no GPU access
 
-    if (!strcmp(precision, "fp64"))  return run<double>(duration, N, "fp64");
-    if (!strcmp(precision, "fp32"))  return run<float>(duration, N, "fp32");
-    if (!strcmp(precision, "fp16"))  return run<_Float16>(duration, N, "fp16");
-    if (!strcmp(precision, "int64")) return run<uint64_t>(duration, N, "int64");
-    if (!strcmp(precision, "int32")) return run<uint32_t>(duration, N, "int32");
-    if (!strcmp(precision, "int16")) return run<uint16_t>(duration, N, "int16");
-    return run<uint8_t>(duration, N, "int8");
+    if (!strcmp(precision, "fp64"))  return run<double>(duration, N, "fp64", blocks_arg);
+    if (!strcmp(precision, "fp32"))  return run<float>(duration, N, "fp32", blocks_arg);
+    if (!strcmp(precision, "fp16"))  return run<_Float16>(duration, N, "fp16", blocks_arg);
+    if (!strcmp(precision, "int64")) return run<uint64_t>(duration, N, "int64", blocks_arg);
+    if (!strcmp(precision, "int32")) return run<uint32_t>(duration, N, "int32", blocks_arg);
+    if (!strcmp(precision, "int16")) return run<uint16_t>(duration, N, "int16", blocks_arg);
+    return run<uint8_t>(duration, N, "int8", blocks_arg);
 }

@@ -4,12 +4,13 @@
 // component=GPU/Memory/Bandwidth
 // description=Read-only streaming kernel of the rocprof-compute roofline (HBM_bw): every thread reads its own 16-byte elements once per launch, non-temporal loads; HBM read bandwidth
 // tags=memory-bound;bandwidth;read-only
-// version=0.1.0
+// version=0.2.0
 // extra_build_flags=
 //
 // # param.<name>=<default>|<valid values>|<effect>
 // param.duration=required|> 0 (seconds)|Length of the timed loop
 // param.bytes=4294967296|>= 1048576|Data read per launch; rounded up to whole steps (blocks x 256 threads x 16 loads x 16 B); must be much larger than the Infinity Cache (256 MB)
+// param.blocks=auto|auto or 1 ... 1048576|Number of thread blocks (256 threads each); auto = 128 per CU (as rocprof-compute), fills the GPU (Level 1). Fewer blocks leave wave slots or whole CUs idle (Level 2 parallelism sweep; 228 = one block per CU on the MI300A)
 //
 // # Expectations (profile mode). To be confirmed with a disassembly (--save-temps).
 // # expect_isa=global_load_dwordx4
@@ -129,10 +130,24 @@ static bool parse_ull(const char* s, unsigned long long* out) {
     return true;
 }
 
+// --blocks: "auto" (stored as 0) = the Level 1 grid of the benchmark, or a block count
+static const unsigned long long MAX_BLOCKS = 1ULL << 20;
+static bool parse_blocks(const char* s, unsigned long long* out) {
+    if (!strcmp(s, "auto")) { *out = 0; return true; }
+    char* end;
+    errno = 0;
+    if (*s == '-') return false;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (errno || end == s || *end != '\0' || v < 1 || v > MAX_BLOCKS) return false;
+    *out = v;
+    return true;
+}
+
 int main(int argc, char** argv) {
     double duration = 0;
     unsigned long long bytes = 4ULL * 1024 * 1024 * 1024;   // 4 GiB as in rocprof-compute
-    bool check = false, have_duration = false, have_bytes = false;
+    bool check = false, have_duration = false, have_bytes = false, have_blocks = false;
+    unsigned long long blocks_arg = 0;             // --blocks auto
 
     // ---- arguments (contract section 4) ----
     for (int i = 1; i < argc; ++i) {
@@ -154,6 +169,13 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "read: --bytes must be an integer between 1048576 and 2^40 (got '%s')\n", val);
                 return 1;
             }
+        } else if (!strcmp(key, "--blocks")) {
+            if (have_blocks) { fprintf(stderr, "read: --blocks given twice\n"); return 1; }
+            have_blocks = true;
+            if (!parse_blocks(val, &blocks_arg)) {
+                fprintf(stderr, "read: --blocks must be auto or an integer between 1 and 1048576 (got '%s')\n", val);
+                return 1;
+            }
         } else {
             fprintf(stderr, "read: unknown option %s\n", key);
             return 1;
@@ -172,7 +194,7 @@ int main(int argc, char** argv) {
     // Sizes as in rocprof-compute (device_memory_bw_benchmark): whole steps of
     // blocks x threads x UNROLL elements of 16 B; the data set is rounded up.
     const unsigned cus = (unsigned)prop.multiProcessorCount;
-    const unsigned blocks = BLOCKS_PER_CU * cus;
+    const unsigned blocks = blocks_arg ? (unsigned)blocks_arg : BLOCKS_PER_CU * cus;
     const unsigned long long elems_per_step = (unsigned long long)blocks * WORKGROUP_SIZE * UNROLL;
     const unsigned long long want_elems = bytes / ELEM_SIZE;
     const long num_steps = (long)((want_elems + elems_per_step - 1) / elems_per_step);

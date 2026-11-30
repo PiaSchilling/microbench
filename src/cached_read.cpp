@@ -4,13 +4,14 @@
 // component=GPU/Memory/Bandwidth
 // description=Independent 16-byte reads from a buffer shared by all blocks (global_load_dwordx4), consecutive addresses per wavefront, values only marked as used (no arithmetic); read bandwidth of the cache level the buffer fits in (L1, L2, LLC)
 // tags=memory-bound;bandwidth;read-only;cache
-// version=0.2.0
+// version=0.3.0
 // extra_build_flags=
 //
 // # param.<name>=<default>|<valid values>|<effect>
 // param.duration=required|> 0 (seconds)|Length of the timed loop
 // param.working_set_bytes=16384|power of two, >= 16384, <= 1073741824|Size of the shared buffer; selects the cache level (L1 32 KiB per CU, L2 4 MiB per XCD, LLC 256 MiB)
 // param.iterations=1000|>= 1|Loop iterations per thread and launch (4 reads of 16 B each); controls the launch length
+// param.blocks=auto|auto or 1 ... 1048576|Number of thread blocks (256 threads each); auto = 128 per CU, fills the GPU (Level 1). Fewer blocks leave wave slots or whole CUs idle (Level 2 parallelism sweep; 228 = one block per CU on the MI300A)
 //
 // # Expectations (profile mode). To be confirmed with a disassembly (--save-temps).
 // # expect_isa=global_load_dwordx4
@@ -168,10 +169,24 @@ static bool parse_ull(const char* s, unsigned long long* out) {
     return true;
 }
 
+// --blocks: "auto" (stored as 0) = the Level 1 grid of the benchmark, or a block count
+static const unsigned long long MAX_BLOCKS = 1ULL << 20;
+static bool parse_blocks(const char* s, unsigned long long* out) {
+    if (!strcmp(s, "auto")) { *out = 0; return true; }
+    char* end;
+    errno = 0;
+    if (*s == '-') return false;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (errno || end == s || *end != '\0' || v < 1 || v > MAX_BLOCKS) return false;
+    *out = v;
+    return true;
+}
+
 int main(int argc, char** argv) {
     double duration = 0;
     unsigned long long ws = 16384, iters_arg = 1000;
-    bool check = false, have_duration = false, have_ws = false, have_iters = false;
+    bool check = false, have_duration = false, have_ws = false, have_iters = false, have_blocks = false;
+    unsigned long long blocks_arg = 0;             // --blocks auto
 
     // ---- arguments (contract section 4) ----
     for (int i = 1; i < argc; ++i) {
@@ -190,6 +205,9 @@ int main(int argc, char** argv) {
         } else if (!strcmp(key, "--iterations")) {
             seen = &have_iters;
             valid = parse_ull(val, &iters_arg) && iters_arg >= 1 && iters_arg <= 1000000000ULL;
+        } else if (!strcmp(key, "--blocks")) {
+            seen = &have_blocks;
+            valid = parse_blocks(val, &blocks_arg);
         } else {
             fprintf(stderr, "cached_read: unknown option %s\n", key);
             return 1;
@@ -212,7 +230,7 @@ int main(int argc, char** argv) {
     snprintf(pci, sizeof pci, "%04x:%02x:%02x.0",
              (unsigned)prop.pciDomainID, (unsigned)prop.pciBusID, (unsigned)prop.pciDeviceID);
     const unsigned cus = (unsigned)prop.multiProcessorCount;
-    const unsigned blocks = BLOCKS_PER_CU * cus;
+    const unsigned blocks = blocks_arg ? (unsigned)blocks_arg : BLOCKS_PER_CU * cus;
     const unsigned n = (unsigned)(ws / ELEM_BYTES);          // elements in the buffer
     const unsigned quarter = n / SLICES;
     // bytes read per launch: blocks x threads x iterations x 4 reads x 16 B
