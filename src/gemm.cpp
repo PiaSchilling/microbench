@@ -26,7 +26,7 @@
 // gemm: matrix multiplication C = A * B on the VALU (no Matrix Cores), blocked
 // with LDS tiles or naive. K sets the arithmetic intensity: small K is
 // memory-bound, large K compute-bound (Level 2).
-// Source: from sratch by Claude (Opus 5.5).
+// Source: from scratch by Claude (Opus 5.5).
 // Details: docs/benchmarks.md#gemm
 // Interface: docs/benchmark_contract.md
 

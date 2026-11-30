@@ -30,8 +30,7 @@ stores the sum. Accounting: 8 operations per iteration and thread.
 
 **Floating point (since 0.5.0).** The original chain `r = r*r + r` overflows to inf after 7
 (fp16), 10 (fp32) or 13 (fp64) iterations; afterwards the same value repeats, hardly any bits
-toggle and the power draw is far too low although the VALU is fully busy (validation findings 6
-and 12). Now each chain alternates between two FMAs that undo each other:
+toggle and the power draw is far too low although the VALU is fully busy. Now each chain alternates between two FMAs that undo each other:
 
     r = r * a  + b        (a = 1.3, b = 0.7)
     r = r * ai + bi       (ai = 1/a, bi = -b/a)
@@ -119,7 +118,8 @@ the level: `copy_l2` 2 MiB, `copy_llc` 64 MiB, `copy_hbm` 4 GiB. Up to 64 MiB a 
 the arrays several times (about 16 copies per thread), otherwise a launch of a few microseconds
 would mostly measure the launch overhead; above, every element is copied once per launch, as in
 STREAM. Within a pass neighbouring lanes copy neighbouring elements (coalesced), also after the
-wrap-around. No L1 run: the L1 is assumed write-through (to be checked, measurement queue item 5).
+wrap-around. No L1 run: the L1 is write-through (`scatter` on an L1-sized table is as fast as on
+an L2-sized one).
 
 **Difference to STREAM Copy.** Element type `uint4` instead of `double` (STREAM makes the type
 configurable); the cache-level runs deliberately break the STREAM rule that the arrays must be
@@ -210,8 +210,7 @@ the L2 (20.6 TB/s, L2 68 %, beyond L2 69 %) instead of the Infinity Cache. 0.2.0
 block-wise sweep with pseudo-random start positions.
 
 **Why not `reuse`.** `reuse` (rocprof-compute) computes a modulo index for every 4-byte load and is
-therefore VALU-bound for the L1 (VALU 97 %, L1 axis 34 %; AMD's own comment notes the cost);
-see validation finding 15.
+therefore VALU-bound for the L1 (VALU 97 %; AMD's own comment in the source notes the cost).
 
 **Grid and levels.** Fixed grid (128 blocks per CU × 256 threads), `--iterations` (default 1000)
 sets the launch length (blocks × 256 × iterations × 4 × 16 B per launch). Runs: `cached_read_l1`
@@ -253,7 +252,7 @@ cache.
 **History.** Named `cache` until 2026-11-10 (renamed: too similar to `chase`, and the only
 benchmark named after its component; `reuse` names the access pattern). It replaces cache 0.1.0
 (own kernel: every block read its own chunk, 4 blocks per CU, double), which reached only
-~14 TB/s for both L1 and L2, probably because of too few blocks per CU (validation finding 14).
+~14 TB/s for both L1 and L2, probably because of too few blocks per CU.
 
 ## chase
 
@@ -265,18 +264,17 @@ the vector L1 (not the scalar cache).
 
 ## gather
 
-**Level 2 since 2026-11-26.** Rule: Level 1 drives one path with the ideal access to its maximum;
-deliberate deviations from the ideal (irregular order, partial lines, expensive operations,
-conflicts) are Level 2. gather adds no new corner (on L1/L2 it loads the same axes as
-`cached_read`/`copy`, with less useful data) and is the base of the irregular Level 2 family
-(`scatter_add`, `triad_gather`, …). Until then Level 1 (rule of 2026-11-23: widest access per lane).
+**Level 2.** Level 1 drives one path with the ideal access to its maximum; deliberate deviations
+from the ideal (irregular order, partial lines, expensive operations, conflicts) are Level 2.
+gather reaches no new maximum: on L1 and L2 it loads the same units as `cached_read` and `copy`,
+with less useful data per request.
 
 **Kernel.** Own implementation. The threads read elements of the table `t` at the addresses
 given by an index array, `t[idx[k]]`, and sum them; every thread stores its sum once
 (contiguous). The accesses are independent of each other; this is the counterpart of `chase`,
 where every access depends on the previous one. Gather/scatter as an access type is standard
-(vector machines, HPC Challenge RandomAccess, Uwe Küster's loops); no code was taken over (the
-HPCC RandomAccess code has no license).
+(vector machines, HPC Challenge RandomAccess); no code was taken over (the HPCC RandomAccess
+code has no license).
 
 **Index.** The index visits every `stride`-th element of `t` exactly once (default stride 128 B =
 one access per cache line), in a random permutation (Fisher–Yates, fixed seed), without
@@ -298,8 +296,7 @@ incrementally, without a division per access). The memory level is selected by
 lane, as in all Level 1 memory benchmarks (`read`, `write`, `shared_read`): Level 1 drives the path
 to its maximum. For irregular accesses the limit is the number of requests (one cache line per
 access), not the data width; 16 B per request gives the most useful data at that request rate. The
-sums are integer adds (`a_gflop = 0`). Until version 0.2.0: 8-byte `double` elements (changed
-2026-11-23; the measurement of 18.11. used 0.2.0).
+sums are integer adds (`a_gflop = 0`). Up to version 0.2.0: 8-byte `double` elements.
 
 **Bytes.** Nominal: 16 B table + 4 B index per access, plus 16 B result per thread and launch.
 The hardware moves whole cache lines; with one access per line (stride 128 B) and a table larger
@@ -312,12 +309,6 @@ dominate the nominal bytes; compare such runs by `d_gaccess_per_s`. The extra fi
 **Verification.** The sums of all threads are recomputed on the host (about as many additions as
 accesses per launch). A sample with a fixed step is not enough: with `g mod n = 0` every thread
 visits only one index position, so a sample can miss whole positions.
-
-**Related benchmarks (planned).** Level 1, each as its own small benchmark: `scatter`
-(irregular writes, built 2026-11-23) and `atomic` (atomic read-modify-write,
-executed in the L2). Level 2, from Uwe's loops: combinations and realistic variants such as
-updates with duplicates and a conflict rate (`random_accumulate` vs. `_fake`, HPCC RandomAccess
-style XOR updates), `random_axpy`, several indirect streams.
 
 **Strided order (removed in 0.4.0).** Measured 2026-11-25 (0.3.0, stride 128 B): strided and
 random differ by < 5 % on every level, for gather and scatter. Stride sweep 2026-11-26 (gather, L2
@@ -334,8 +325,8 @@ random differ by < 5 % on every level, for gather and scatter. Stride sweep 2026
 Below 128 B strided accesses share cache lines (factor ≈ accesses per line: 16 B coalesced like
 `read`, 64 B two per line); from 128 B on every access touches its own line in both orders and the
 order does not matter, in the caches and in HBM; 4096 B on the L2 shows no channel or set conflict
-effect. Strided therefore adds no Level 1 point: coalesced it duplicates `read`/`cached_read`,
-partial-line use is an inefficiency (Level 2 candidate, `level2_catalog`).
+effect. A strided order therefore adds nothing: coalesced it duplicates `read`/`cached_read`, and
+partly used lines are a separate inefficiency.
 
 ## scatter
 
@@ -344,8 +335,8 @@ partial-line use is an inefficiency (Level 2 candidate, `level2_catalog`).
 index: `t[idx[k]] = value(k)`. The value is computed from `k`, so apart from the index nothing is
 read: 16 B irregular write + 4 B index per access, as `gather` has 16 B irregular read + 4 B index.
 The accesses are independent of each other; there is no arithmetic (`a_gflop = 0`).
-Uwe Küster's form `a(index(i)) = b(i)` adds a sequential read stream `b`; that combines two access
-patterns and therefore belongs to Level 2 (version 0.2.0 still read `b`, changed 2026-11-23).
+Up to version 0.2.0 the kernel also read a sequential stream `b` (`t[idx[k]] = b[k]`); that combines
+two access patterns and was removed.
 
 **Index, grid, memory level.** Exactly as in `gather`: the index visits every `stride`-th element
 of `t` once, as a random permutation (same seed; strided order removed in 0.4.0, see `gather`); fixed

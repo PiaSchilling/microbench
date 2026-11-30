@@ -17,13 +17,12 @@
 // expect_counters=
 // ---- end metadata ----
 //
-// gather: the threads read 16-byte elements (the widest load per lane) of the table t
-// at the addresses given by an index array (t[idx[k]]); the accesses are independent of each other. The index
-// visits every stride-th element of t once, in a random order (since 0.4.0; the
-// strided order was removed: at 128 B it gave the same result). Fixed grid
-// (128 blocks per CU); small tables are read
-// many times per launch, large ones once. Measures the bandwidth of irregular
-// reads per memory level; the counterpart of chase (dependent accesses, latency).
+// gather: the threads read 16-byte elements (the widest load per lane) of the
+// table t at the addresses given by an index array (t[idx[k]]); the accesses are
+// independent of each other. The index visits every stride-th element of t once,
+// in a random order. Fixed grid (128 blocks per CU); small tables are read many
+// times per launch, large ones once. Measures the bandwidth of irregular reads per
+// memory level; the counterpart of chase (dependent accesses, latency).
 // Source: own implementation (gather as in the HPC Challenge).
 // Details: docs/benchmarks.md#gather
 // Interface: docs/benchmark_contract.md

@@ -22,11 +22,10 @@
 // value is computed from k, so apart from the index nothing is read (mirror image
 // of gather: 16 B irregular read + 4 B index there, 16 B irregular write + 4 B
 // index here). Same index as gather: every stride-th element of t once, in a
-// random order (since 0.4.0; strided order removed as in gather). Fixed grid (128 blocks per CU);
-// small tables are written many times per launch (always with the same values),
-// large ones once. Measures irregular writes per memory level.
-// Source: own implementation. Uwe Kuester's form a(index(i)) = b(i) (with a read
-// stream b) combines two patterns and belongs to Level 2.
+// random order. Fixed grid (128 blocks per CU); small tables are written many
+// times per launch (always with the same values), large ones once. Measures
+// irregular writes per memory level.
+// Source: own implementation.
 // Details: docs/benchmarks.md#scatter
 // Interface: docs/benchmark_contract.md
 

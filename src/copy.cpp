@@ -21,7 +21,7 @@
 // computation. Fixed grid (128 blocks per CU); working sets up to 64 MiB are copied
 // several times per launch (about 16 copies per thread), larger ones once, as in
 // write. Same access pattern for read and write, so it is a Level 1 benchmark.
-// Addresses are 32-bit byte offsets from the array base pointers (since 0.5.0):
+// Addresses are 32-bit byte offsets from the array base pointers:
 // the compiler then uses loads/stores with a scalar base and a 32-bit vector
 // offset instead of 64-bit address arithmetic (less VALU load); hence at most
 // 2 GiB per array.

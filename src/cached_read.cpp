@@ -23,15 +23,14 @@
 // elements (coalesced). Every block sweeps its quarters in steps of one block
 // (256 elements = 4 KiB) per iteration, starting at a pseudo-random, 4 KiB-aligned
 // position per block, so blocks that run at the same time read unrelated parts of
-// the buffer (since 0.2.0; in 0.1.0 neighbouring waves re-read each other's data
-// one iteration later, and the LLC run was served mostly by the L2). Offsets are
+// the buffer and an element is only re-read after a long reuse distance. Offsets are
 // 32-bit byte offsets with a bit mask (buffer size a power of two): 2 VALU address
 // instructions per 4 loads. The loaded values only feed an empty inline asm
 // statement, so the reads stay in the loop without arithmetic (as shared_read
 // --consume asm). Reuse of the buffer within a launch keeps it in the cache level
 // it fits in (the L2 is invalidated at kernel boundaries).
 // Read counterpart of write and copy for the cache levels; HBM reads: read.
-// Source: own implementation. Reference for comparison: reuse (rocprof-compute).
+// Source: own implementation. Reference for comparison: reuse (rocprof-compute, src/experimental).
 // Details: docs/benchmarks.md#cached_read
 // Interface: docs/benchmark_contract.md
 

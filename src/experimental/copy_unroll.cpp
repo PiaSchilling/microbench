@@ -23,7 +23,7 @@
 // k+(U-1)g: first all U loads, then all U stores. With U = 1 it is copy 0.5.0, where
 // every wavefront waits for its load before the next one is issued (one load in
 // flight). Question: is copy_hbm (3.47 TB/s) below copy 0.3.0 (3.76 TB/s) because of
-// too little memory parallelism per wavefront? (measure_queue item 11)
+// too little memory parallelism per wavefront?
 // 0.2.0: --grid full (one thread per element, as copy 0.3.0) to test the second
 // hypothesis: the DRAM access order of the fixed grid (several distant regions
 // active at the same time) instead of one front through memory.

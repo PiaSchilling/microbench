@@ -24,7 +24,7 @@
 // the LDS read bandwidth; theoretical peak 128 B per clock and CU.
 // --consume asm (default): the loaded values only feed an empty inline asm statement,
 // so the reads stay in the loop without arithmetic (VALU close to 0). --consume sum:
-// the values are summed (VALU about 40 %), the variant of version 0.1.0.
+// the values are summed (VALU about 40 %).
 // Source: own implementation. Reference for comparison: shared_read_rocprof.
 // Details: docs/benchmarks.md#shared_read
 // Interface: docs/benchmark_contract.md

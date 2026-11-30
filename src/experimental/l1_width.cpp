@@ -21,7 +21,7 @@
 // l1_width: the kernel of cached_read 0.2.0 (block-wise sweep, pseudo-random start per
 // block, four reads per iteration, one per quarter, 32-bit byte offsets, values only fed
 // to an empty inline asm), with the load width as a parameter. Experiment for the L1
-// axis (project note axis_validation.md, "L1: width experiment"): per width, L1 lookups
+// axis: per width, L1 lookups
 // per instruction, lookups per clock and CU, bytes per clock and CU.
 // Lives in src/experimental/; build and run with --src-dir src/experimental and
 // --config config/runs_experimental.cfg.

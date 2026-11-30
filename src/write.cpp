@@ -21,10 +21,9 @@
 // Fixed grid (128 blocks per CU); buffers up to 64 MiB are written several times
 // per launch (about 16 stores per thread), larger ones once. The counterpart of
 // read. The L1 is write-through, so the smallest meaningful level is the L2.
-// Addresses are 32-bit byte offsets from the buffer base pointer (since 0.2.0, as
-// copy 0.5.0): the compiler then uses stores with a scalar base and a 32-bit
-// vector offset instead of 64-bit address arithmetic (less VALU load); hence at
-// most 2 GiB.
+// Addresses are 32-bit byte offsets from the buffer base pointer (as in copy):
+// the compiler then uses stores with a scalar base and a 32-bit vector offset
+// instead of 64-bit address arithmetic (less VALU load); hence at most 2 GiB.
 // Source: own implementation.
 // Details: docs/benchmarks.md#write
 // Interface: docs/benchmark_contract.md
