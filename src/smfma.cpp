@@ -228,7 +228,7 @@ static bool parse_blocks(const char* s, unsigned long long* out) {
 
 int main(int argc, char** argv) {
     double duration = 0;
-    const char* precision = "fp64";
+    const char* precision = "fp16";
     long iters = 2000;
     bool check = false, have_duration = false, have_prec = false, have_iters = false, have_blocks = false;
     unsigned long long blocks_arg = 0;             // --blocks auto
