@@ -14,8 +14,8 @@ benchmarks is described in `docs/benchmark_contract.md`.
 | [write](#write) | 1 | L2, LLC, HBM | write bandwidth |
 | [cached_read](#cached_read) | 1 | L1, L2, LLC | read bandwidth per cache level (own kernel, 16-byte loads, no arithmetic) |
 | [chase](#chase) | 1 | L1, L2, LLC, HBM | load latency per memory level |
-| [gather](#gather) | 2 | L1, L2, LLC, HBM | bandwidth of irregular reads (random order) |
-| [scatter](#scatter) | 2 | L2, LLC, HBM | bandwidth of irregular writes (random order) |
+| [gather](#gather) | 2 | L1, L2, LLC, HBM | bandwidth of irregular reads (strided or random order) |
+| [scatter](#scatter) | 2 | L2, LLC, HBM | bandwidth of irregular writes (strided or random order) |
 | [shared_read](#shared_read) | 1 | LDS | LDS read bandwidth |
 | [shared_read_rocprof_prefill](#shared_read_rocprof_prefill) | test | LDS | test only: LDS_bw after filling the LDS with a pattern |
 | [reuse](#reuse) | ref | L1, L2, LLC | reference only: rocprof-compute cache kernel, for comparison with cached_read |
@@ -302,9 +302,9 @@ where every access depends on the previous one. Gather/scatter as an access type
 code has no license).
 
 **Index.** The index visits every `stride`-th element of `t` exactly once (default stride 128 B =
-one access per cache line), in a random permutation (Fisher–Yates, fixed seed), without
-duplicates. Until 0.3.0 there was also `--pattern strided` (the same lines in address order);
-removed in 0.4.0, see *Strided order (removed)* below.
+one access per cache line). `--pattern strided`: the lines in address order. `--pattern random`
+(default): the same lines in a random permutation (Fisher–Yates, fixed seed), without duplicates.
+Both orders touch the same lines with the same number of accesses; only the order differs.
 
 **Grid and memory level.** Fixed grid as in `read` and `reuse`: 128 blocks per CU × 256 threads,
 independent of the table size. The threads run a grid-stride loop over the accesses `k` of one
@@ -335,7 +335,7 @@ dominate the nominal bytes; compare such runs by `d_gaccess_per_s`. The extra fi
 accesses per launch). A sample with a fixed step is not enough: with `g mod n = 0` every thread
 visits only one index position, so a sample can miss whole positions.
 
-**Strided order (removed in 0.4.0).** Measured 2026-11-25 (0.3.0, stride 128 B): strided and
+**Strided vs. random.** Measured 2026-11-25 (stride 128 B): strided and
 random differ by < 5 % on every level, for gather and scatter. Stride sweep 2026-11-26 (gather, L2
 2 MiB and HBM 4 GiB, strided / random):
 
@@ -350,8 +350,11 @@ random differ by < 5 % on every level, for gather and scatter. Stride sweep 2026
 Below 128 B strided accesses share cache lines (factor ≈ accesses per line: 16 B coalesced like
 `read`, 64 B two per line); from 128 B on every access touches its own line in both orders and the
 order does not matter, in the caches and in HBM; 4096 B on the L2 shows no channel or set conflict
-effect. A strided order therefore adds nothing: coalesced it duplicates `read`/`cached_read`, and
-partly used lines are a separate inefficiency.
+effect. The Level 2 runs therefore use the random order. The strided order matters below 128 B:
+at 16 B it is coalesced (like `read`/`cached_read`), at 32–64 B the lines are only partly used.
+
+**History.** 0.4.0 (2026-11-26) removed `--pattern strided` after the measurements above; 0.5.0
+(2026-12-01) restored it for the partly-used-line case (32–64 B).
 
 ## scatter
 
@@ -364,7 +367,7 @@ Up to version 0.2.0 the kernel also read a sequential stream `b` (`t[idx[k]] = b
 two access patterns and was removed.
 
 **Index, grid, memory level.** Exactly as in `gather`: the index visits every `stride`-th element
-of `t` once, as a random permutation (same seed; strided order removed in 0.4.0, see `gather`); fixed
+of `t` once, in address order (`strided`) or as a random permutation (`random`, default, same seed); fixed
 grid of 128 blocks per CU × 256 threads; tables up to 64 MiB are written in a whole number of
 rounds per launch (about 16 accesses per thread), larger ones once per launch. In the cache runs
 the same element of `t` is therefore written several times per launch, always with the same value
