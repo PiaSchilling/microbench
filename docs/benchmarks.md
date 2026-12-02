@@ -26,9 +26,9 @@ benchmarks is described in `docs/benchmark_contract.md`.
 
 All Level 1 benchmarks except `chase` accept `--blocks <n>`, the number of thread blocks of 256
 threads. Without the option (or with `--blocks auto`) every benchmark runs its Level 1 grid, which
-fills the GPU: `fma` 8 blocks per CU (8 × 256 threads = 32 wavefronts per CU, all wave slots
-resident), all others 128 blocks per CU (as in rocprof-compute; only 8 are resident at a time, the
-rest queue). On the MI300A (228 CUs) that is 1824 and 29 184 blocks.
+fills the GPU: 128 blocks per CU (as in rocprof-compute; only 8 are resident at a time, the rest
+queue). On the MI300A (228 CUs) that is 29 184 blocks. (`fma` used 8 blocks per CU, exactly one
+round, until 0.8.0; that left the VALU at 91-93 % of its peak, see `fma`.)
 
 Fewer blocks lower the utilisation of the unit the kernel loads, in two ranges:
 
@@ -77,16 +77,24 @@ because C++ promotes them to signed `int` (65535 × 65535 would overflow → und
 **Known behaviour.** int64 has no native multiply-add; the compiler emits three instructions,
 and the VALU utilization counter exceeds 100 %.
 
-**Why eight chains (0.8.0).** With four chains (Guerreiro's kernel) fp64 reached 44.3 TFLOP/s at
-1665 MHz, 91 % of the peak at that clock (228 CUs × 128 FLOP/clock). The `intensity` benchmark
-with eight independent values per thread reached 46.4 TFLOP/s at 1602 MHz, 99 % (both 752 W,
-2026-12-02). With four chains a dependent multiply-add follows after four instructions, which is
-not enough to hide its latency. Loop counters count down to 0, so the loop condition is a scalar
-instruction. fp32/fp16 are packed explicitly instead of relying on the compiler.
+**Changes in 0.8.0 and why (measurements 2026-12-02, fp64 unless noted).** 0.7.0 reached
+44.3 TFLOP/s at 1665 MHz, 91 % of the peak at that clock (228 CUs × 128 FLOP/clock); the
+`intensity` benchmark (fma, 4096 operations per value) reached 46.4 TFLOP/s at 1602 MHz, 99 %.
+Changes, one by one:
+- Eight chains instead of four (a dependent multiply-add follows after eight instead of four
+  instructions), loop counters count down to 0 (scalar loop condition): 44.8 TFLOP/s at 1660 MHz,
+  93 %. Small effect.
+- Grid: 128 blocks per CU in many short rounds instead of 8 per CU in one round (`--blocks 29184`,
+  same work): 46.4 TFLOP/s. Main effect: with one round the blocks are as long as the launch, and
+  CUs that finish early stay idle until the last block ends.
+- fp32: with the packed vectors the compiler kept the four constants in scalar registers and copied
+  them to vector registers in every pass (22 moves per 16 `v_pk_fma_f32`): 48.7 TFLOP/s at
+  1991 MHz, 42 % of the packed peak. An empty asm statement now keeps them in vector registers.
+- Default `--iterations` 31250 (= 500000 / 16 for 16 times as many blocks; same work per launch).
 
-**History.** 0.8.0 (2026-12-02): eight chains instead of four, explicit packing for fp32/fp16,
-loop counters count down; default `--iterations` 500000 (keeps the launch length about the same,
-since each iteration does twice the work). Results before 0.8.0 are about 9 % below the peak.
+**History.** 0.8.0 (2026-12-02): eight chains instead of four, explicit packing for fp32/fp16 with
+the constants in vector registers, loop counters count down, grid 128 blocks per CU instead of 8;
+default `--iterations` 31250. Results before 0.8.0 are below the peak (fp64 about 9 %).
 0.7.0 (2026-12-02): `--ops_per_element` renamed to `--iterations` (same name as in
 `mfma`, `smfma`, `cached_read`, `shared_read`); JSON field `e_ops_per_element` → `e_loop_iterations`.
 

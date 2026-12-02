@@ -10,9 +10,9 @@
 //
 // # param.<name>=<default>|<valid values>|<effect>
 // param.duration=required|> 0 (seconds)|Length of the timed loop
-// param.iterations=500000|>= 1|Multiply-adds per chain and thread; sets the length of one launch. Not an intensity knob: each thread loads and stores one element per launch, so small values make the run launch-bound, not memory-bound (intensity sweep: benchmark intensity)
+// param.iterations=31250|>= 1|Multiply-adds per chain and thread; sets the length of one launch. Not an intensity knob: each thread loads and stores one element per launch, so small values make the run launch-bound, not memory-bound (intensity sweep: benchmark intensity)
 // param.precision=fp64|see precisions|Data type of the computation (integers are unsigned)
-// param.blocks=auto|auto or 1 ... 1048576|Number of thread blocks (256 threads each); auto = 8 per CU (8 x 256 threads = 32 wavefronts per CU, all wave slots resident), fills the GPU (Level 1). Fewer blocks leave wave slots or whole CUs idle (Level 2 parallelism sweep; 228 = one block per CU on the MI300A)
+// param.blocks=auto|auto or 1 ... 1048576|Number of thread blocks (256 threads each); auto = 128 per CU (32 wavefronts per CU resident, the rest in further rounds), fills the GPU (Level 1). Fewer blocks leave wave slots or whole CUs idle (Level 2 parallelism sweep; 228 = one block per CU on the MI300A)
 //
 // # Expectations (profile mode). To be confirmed with a disassembly (--save-temps)
 // # before they are enabled: the compiler may emit v_fmac_* instead of v_fma_*.
@@ -42,9 +42,11 @@
 // ---------------------------------------------------------------------------
 
 // Multiply-add a*b+c (with -ffp-contract=fast this becomes an FMA for floats).
-// Level 1 grid: 8 blocks x 256 threads = 32 wavefronts per CU = all wave slots resident
-// (more blocks per CU would only queue, the GPU is already full).
-static const int BLOCKS_PER_CU = 8;
+// Level 1 grid: 128 blocks x 256 threads per CU, as in read, cached_read and mfma.
+// 32 wavefronts per CU are resident at a time; the remaining blocks follow in
+// many short rounds, which keeps all CUs busy until the end of the launch. With
+// exactly one round (8 blocks per CU) fp64 reached only 91-93 % of the peak.
+static const int BLOCKS_PER_CU = 128;
 
 template <typename T>
 __device__ __forceinline__ T mad(T a, T b, T c) { return a * b + c; }
@@ -103,7 +105,13 @@ __global__ void arith(const T* A, T* B, long N, T a, T b, T ai, T bi) {
         }
     } else {
         // pairs of FMAs that undo each other: values stay bounded and change
-        const V av = splat(a), bv = splat(b), aiv = splat(ai), biv = splat(bi);
+        V av = splat(a), bv = splat(b), aiv = splat(ai), biv = splat(bi);
+        // Keep the four constants in vector registers. Otherwise the compiler keeps
+        // them in scalar registers and copies them to vector registers again in
+        // every pass (fp32: 22 moves per 16 packed multiply-adds, 42 % of the peak).
+#if defined(__HIP_DEVICE_COMPILE__)
+        asm volatile("" : "+v"(av), "+v"(bv), "+v"(aiv), "+v"(biv));
+#endif
 #pragma unroll 1
         for (long i = N >> 1; i != 0; --i) {
 #pragma unroll
@@ -247,7 +255,7 @@ static const char* const PRECISIONS[] = {"fp64", "fp32", "fp16", "int64", "int32
 
 int main(int argc, char** argv) {
     double duration = 0;
-    long N = 500000;                        // = --iterations
+    long N = 31250;                         // = --iterations
     const char* precision = "fp64";
     bool check = false, have_duration = false, have_ops = false, have_prec = false;
     CommonOptions common;                          // --blocks etc. (common/bench.h)
