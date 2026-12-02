@@ -498,6 +498,23 @@ writes (8 or 4 B per lane) would show whether the width matters (candidate `shar
 **Verification.** After the loop and a barrier every thread reads back its four elements; block 0
 compares them with the value of its last iteration on the host.
 
+## shared_copy
+
+**Kernel.** LDS counterpart of `copy` (own implementation): the same access pattern on both sides,
+mixed read and write traffic on one path (Level 1 rule). Every block uses 16 KiB of LDS, an 8 KiB
+source (filled once) and an 8 KiB destination (4 blocks per CU, as `shared_read`). Per iteration
+every thread reads two 16-byte elements of the source as in `shared_read` (start element moves by
+one wavefront per iteration) and writes them to its two own destination elements as in
+`shared_write` (fixed addresses). An empty `asm volatile("" ::: "memory")` keeps every read and
+write. Local ISA check (clang 18, gfx942): 2 `ds_read_b128`, 2 `ds_write_b128` per iteration; each
+write waits for its read (`s_waitcnt lgkmcnt`), as in any copy, hidden by the other wavefronts.
+
+**Accounting.** Bytes = read + written (as `copy`). Expected between `shared_write` (37 TB/s) and
+`shared_read` (59 TB/s), if reads and writes share the LDS bandwidth.
+
+**Verification.** After the loop every thread reads back its two destination elements; block 0
+compares them with the source elements of its last iteration.
+
 ## shared_chase
 
 **Kernel.** LDS counterpart of `chase` (own implementation). One block of 256 threads copies a
