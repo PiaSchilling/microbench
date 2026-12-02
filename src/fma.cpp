@@ -56,8 +56,6 @@ __device__ __forceinline__ uint16_t mad<uint16_t>(uint16_t a, uint16_t b, uint16
     return (uint16_t)((unsigned)a * (unsigned)b + (unsigned)c);
 }
 
-static const int CHAINS = 4;   // independent chains per thread, as in Guerreiro et al.
-
 // Register type of one chain: two packed values for fp32 and fp16 (the VALU has
 // packed multiply-adds for both), one value otherwise.
 template <typename T> struct Lane { typedef T type; static constexpr int n = 1; };
@@ -65,6 +63,15 @@ template <> struct Lane<float> {
     typedef float type __attribute__((vector_size(8))); static constexpr int n = 2; };
 template <> struct Lane<_Float16> {
     typedef _Float16 type __attribute__((vector_size(4))); static constexpr int n = 2; };
+
+// Start value of chain c: x + c (one value) or (x + 2c, x + 2c + 1) (two values)
+template <typename T>
+__device__ __forceinline__ typename Lane<T>::type start(T x, int c) {
+    typename Lane<T>::type v;
+    if constexpr (Lane<T>::n == 1) v = x + (T)c;
+    else for (int l = 0; l < Lane<T>::n; ++l) v[l] = x + (T)(c * Lane<T>::n + l);
+    return v;
+}
 
 // Value with all lanes set to x
 template <typename T>
@@ -75,31 +82,34 @@ __device__ __forceinline__ typename Lane<T>::type splat(T x) {
     return v;
 }
 
+// Sum of all values of a chain
+template <typename T>
+__device__ __forceinline__ T lane_sum(typename Lane<T>::type v) {
+    if constexpr (Lane<T>::n == 1) return v;
+    else { T s = 0; for (int l = 0; l < Lane<T>::n; ++l) s += v[l]; return s; }
+}
+
+// Four independent chains r0..r3 per thread, as in Guerreiro et al. (named
+// variables, no array: the compiler may turn a small array of 8-bit values into
+// one packed register, and then needs extra instructions to unpack it).
 // N multiply-adds per value in total (accounting: 2 operations per multiply-add,
-// CHAINS x Lane<T>::n values per thread). a, b, ai, bi are only used for
-// floating-point types.
+// 4 x Lane<T>::n values per thread). a, b, ai, bi are only used for floats.
 template <typename T>
 __global__ void arith(const T* A, T* B, long N, T a, T b, T ai, T bi) {
     typedef typename Lane<T>::type V;
-    constexpr int L = Lane<T>::n;
     size_t threadId = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
 
-    // start values r0, r0+1, r0+2, ... (one per value)
-    const T r0 = A[threadId];
-    V r[CHAINS];
-#pragma unroll
-    for (int c = 0; c < CHAINS; ++c) {
-        if constexpr (L == 1) r[c] = r0 + (T)c;
-        else for (int l = 0; l < L; ++l) r[c][l] = r0 + (T)(c * L + l);
-    }
+    const T x = A[threadId];
+    V r0 = start(x, 0), r1 = start(x, 1), r2 = start(x, 2), r3 = start(x, 3);
 
-    // Loop counters count down to 0: a 64-bit comparison with 0 is a scalar
-    // instruction (a comparison "less than" would be a vector instruction).
     if constexpr (std::is_integral<T>::value) {
-#pragma unroll 1
-        for (long i = N; i != 0; --i) {
-#pragma unroll
-            for (int c = 0; c < CHAINS; ++c) r[c] = mad(r[c], r[c], r[c]);
+        // as in Guerreiro et al.
+#pragma unroll 4
+        for (long i = 0; i < N; i++) {
+            r0 = mad(r0, r0, r0);
+            r1 = mad(r1, r1, r1);
+            r2 = mad(r2, r2, r2);
+            r3 = mad(r3, r3, r3);
         }
     } else {
         // pairs of FMAs that undo each other: values stay bounded and change
@@ -110,26 +120,19 @@ __global__ void arith(const T* A, T* B, long N, T a, T b, T ai, T bi) {
 #if defined(__HIP_DEVICE_COMPILE__)
         asm volatile("" : "+v"(av), "+v"(bv), "+v"(aiv), "+v"(biv));
 #endif
+        // the counter counts down to 0: a 64-bit comparison with 0 is a scalar
+        // instruction ("less than" would be a vector instruction)
 #pragma unroll 1
         for (long i = N >> 1; i != 0; --i) {
-#pragma unroll
-            for (int c = 0; c < CHAINS; ++c) r[c] = r[c] * av + bv;
-#pragma unroll
-            for (int c = 0; c < CHAINS; ++c) r[c] = r[c] * aiv + biv;
+            r0 = r0 * av + bv;    r1 = r1 * av + bv;    r2 = r2 * av + bv;    r3 = r3 * av + bv;
+            r0 = r0 * aiv + biv;  r1 = r1 * aiv + biv;  r2 = r2 * aiv + biv;  r3 = r3 * aiv + biv;
         }
         if (N & 1) {              // odd N: one more step, so the total stays N
-#pragma unroll
-            for (int c = 0; c < CHAINS; ++c) r[c] = r[c] * av + bv;
+            r0 = r0 * av + bv;    r1 = r1 * av + bv;    r2 = r2 * av + bv;    r3 = r3 * av + bv;
         }
     }
 
-    T sum = 0;
-#pragma unroll
-    for (int c = 0; c < CHAINS; ++c) {
-        if constexpr (L == 1) sum += r[c];
-        else for (int l = 0; l < L; ++l) sum += r[c][l];
-    }
-    B[threadId] = sum;
+    B[threadId] = (T)(lane_sum<T>(r0) + lane_sum<T>(r1) + lane_sum<T>(r2) + lane_sum<T>(r3));
 }
 
 // ---------------------------------------------------------------------------
@@ -215,9 +218,9 @@ static int run(double duration, long N, const char* precision, unsigned long lon
         if (bad) fprintf(stderr, "fma: verification failed: %zu of %zu results not finite\n", bad, total);
     }
 
-    // CHAINS x lanes multiply-adds per iteration, 2 operations each (mul + add).
+    // 4 chains x lanes multiply-adds per iteration, 2 operations each (mul + add).
     // For integers these are nominal operations, not necessarily 2 instructions.
-    const double a_gflop = (double)launches * total * N * CHAINS * Lane<T>::n * 2 / 1e9;
+    const double a_gflop = (double)launches * total * N * 4 * Lane<T>::n * 2 / 1e9;
     const double a_gbyte = (double)launches * total * 2 * sizeof(T) / 1e9;   // 1 load + 1 store
     const double a_intensity = a_gflop / a_gbyte;
 

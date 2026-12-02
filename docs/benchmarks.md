@@ -87,7 +87,9 @@ Found step by step:
 - Eight chains instead of four: 44.8 TFLOP/s at 1660 MHz with the old grid, +2 points. Not kept:
   with eight `uint8_t` chains the compiler packed the int8 values into 32-bit registers and spent
   about two shift/or/perm instructions per multiply-add on unpacking (19.3 TOP/s instead of 55.7);
-  four chains as in Guerreiro's kernel keep the kernel simple and int8 clean.
+  four chains as in Guerreiro's kernel keep the kernel simple. They must be named variables
+  (`r0`..`r3`) as in Guerreiro's kernel: an array `r[4]` of `uint8_t` was again packed into one
+  register (23.3 TOP/s); the integer loop is Guerreiro's loop unchanged.
 - fp32/fp16: packed explicitly as two-element vectors. Without the empty asm statement the
   compiler kept the four constants in scalar registers and copied them to vector registers in every
   pass (fp32: 22 moves per 16 `v_pk_fma_f32`, 42 % of the packed peak).
