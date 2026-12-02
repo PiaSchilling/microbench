@@ -50,10 +50,10 @@ output gives it. Sweep runs in `config/runs.cfg` are named after the Level 1 run
 ## fma
 
 **Kernel.** Based on Guerreiro et al. (HPCA 2018, `computeKernel.cu`), ported to HIP. Each
-thread loads one value, runs eight independent chains of `--iterations` multiply-adds and
+thread loads one value, runs four independent chains of `--iterations` multiply-adds and
 stores the sum. fp32 and fp16 use explicit two-element vectors, so each chain holds two values
 and every instruction is a packed multiply-add (`v_pk_fma_f32`, `v_pk_fma_f16`). Accounting:
-2 operations per multiply-add; per iteration and thread 16 operations (fp64, integers) or 32
+2 operations per multiply-add; per iteration and thread 8 operations (fp64, integers) or 16
 (fp32, fp16). `--iterations` only sets the
 length of one launch; it is not an intensity knob (one load and one store per thread and launch,
 so small values make the run launch-bound, not memory-bound).
@@ -80,26 +80,26 @@ and the VALU utilization counter exceeds 100 %.
 **Changes in 0.8.0 and why (measurements 2026-12-02, fp64 unless noted).** 0.7.0 reached
 44.3 TFLOP/s at 1665 MHz, 91 % of the peak at that clock (228 CUs × 128 FLOP/clock); the
 `intensity` benchmark (fma, 4096 operations per value) reached 46.4 TFLOP/s at 1602 MHz, 99 %.
-Changes, one by one:
-- Eight chains instead of four (a dependent multiply-add follows after eight instead of four
-  instructions), loop counters count down to 0 (scalar loop condition): 44.8 TFLOP/s at 1660 MHz,
-  93 %. Small effect.
-- Grid: 128 blocks per CU in many short rounds instead of 8 per CU in one round (`--blocks 29184`,
-  same work): 46.4 TFLOP/s. Main effect: with one round the blocks are as long as the launch, and
-  CUs that finish early stay idle until the last block ends.
-- fp32: with the packed vectors the compiler kept the four constants in scalar registers and copied
-  them to vector registers in every pass (22 moves per 16 `v_pk_fma_f32`): 48.7 TFLOP/s at
-  1991 MHz, 42 % of the packed peak. An empty asm statement now keeps them in vector registers.
-- Default `--iterations` 31250 (= 500000 / 16 for 16 times as many blocks; same work per launch).
-- int8: with eight `uint8_t` chains the compiler packed four chains into one 32-bit register and
-  spent about three shift/or/perm instructions per multiply-add on unpacking (19.3 TOP/s, 33 %;
-  0.7.0 with four chains: 55.7 TOP/s). The VALU has no 8-bit multiply-add; the chains are now
-  vectors of two 16-bit integers (`v_pk_mul_lo_u16` + `v_pk_add_u16`), the low 8 bits are the
-  8-bit result. Expected: about the int16 rate.
+Found step by step:
+- Grid (main effect): 128 blocks per CU in many short rounds instead of 8 per CU in one round
+  (`--blocks 29184`, same work): 46.4 TFLOP/s. With one round the blocks are as long as the
+  launch, and CUs that finish early stay idle until the last block ends.
+- Eight chains instead of four: 44.8 TFLOP/s at 1660 MHz with the old grid, +2 points. Not kept:
+  with eight `uint8_t` chains the compiler packed the int8 values into 32-bit registers and spent
+  about two shift/or/perm instructions per multiply-add on unpacking (19.3 TOP/s instead of 55.7);
+  four chains as in Guerreiro's kernel keep the kernel simple and int8 clean.
+- fp32/fp16: packed explicitly as two-element vectors. Without the empty asm statement the
+  compiler kept the four constants in scalar registers and copied them to vector registers in every
+  pass (fp32: 22 moves per 16 `v_pk_fma_f32`, 42 % of the packed peak).
+- Loop counters count down to 0, so the loop condition is a scalar instruction.
+- Default `--iterations` 62500 (500000 / 8: 16 times as many blocks, twice the values per thread in
+  fp32/fp16; about the same work per launch).
+With eight chains and the new grid (intermediate state): fp64 98 %, fp32 98 %, fp16 99 % of the peak
+at the measured clock. To be confirmed with four chains.
 
-**History.** 0.8.0 (2026-12-02): eight chains instead of four, explicit packing for fp32/fp16 with
-the constants in vector registers, loop counters count down, grid 128 blocks per CU instead of 8;
-default `--iterations` 31250. Results before 0.8.0 are below the peak (fp64 about 9 %).
+**History.** 0.8.0 (2026-12-02): grid 128 blocks per CU instead of 8, explicit packing for
+fp32/fp16 with the constants in vector registers, loop counters count down; still four chains;
+default `--iterations` 62500. Results before 0.8.0 are below the peak (fp64 about 9 %, fp32 more).
 0.7.0 (2026-12-02): `--ops_per_element` renamed to `--iterations` (same name as in
 `mfma`, `smfma`, `cached_read`, `shared_read`); JSON field `e_ops_per_element` → `e_loop_iterations`.
 

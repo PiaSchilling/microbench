@@ -2,7 +2,7 @@
 // benchmark=fma
 // level=1
 // component=GPU/Compute/VALU
-// description=Eight independent FMA chains per thread (fp32/fp16: eight packed chains of two values) with bounded, changing values; compute pole of the design space
+// description=Four independent FMA chains per thread (fp32/fp16: four packed chains of two values) with bounded, changing values; compute pole of the design space
 // tags=compute-bound;valu
 // version=0.8.0
 // precisions=fp64,fp32,fp16,int64,int32,int16,int8
@@ -10,7 +10,7 @@
 //
 // # param.<name>=<default>|<valid values>|<effect>
 // param.duration=required|> 0 (seconds)|Length of the timed loop
-// param.iterations=31250|>= 1|Multiply-adds per chain and thread; sets the length of one launch. Not an intensity knob: each thread loads and stores one element per launch, so small values make the run launch-bound, not memory-bound (intensity sweep: benchmark intensity)
+// param.iterations=62500|>= 1|Multiply-adds per chain and thread; sets the length of one launch. Not an intensity knob: each thread loads and stores one element per launch, so small values make the run launch-bound, not memory-bound (intensity sweep: benchmark intensity)
 // param.precision=fp64|see precisions|Data type of the computation (integers are unsigned)
 // param.blocks=auto|auto or 1 ... 1048576|Number of thread blocks (256 threads each); auto = 128 per CU (32 wavefronts per CU resident, the rest in further rounds), fills the GPU (Level 1). Fewer blocks leave wave slots or whole CUs idle (Level 2 parallelism sweep; 228 = one block per CU on the MI300A)
 //
@@ -22,13 +22,11 @@
 // expect_counters=
 // ---- end metadata ----
 //
-// fma: every thread runs eight independent chains of multiply-adds on values in
+// fma: every thread runs four independent chains of multiply-adds on values in
 // registers; no memory traffic inside the loop. Measures peak VALU throughput
 // per precision (compute corner of the design space). fp32 and fp16 use explicit
 // two-element vectors, so every instruction is a packed multiply-add on two
-// values (16 values per thread). Eight chains keep eight independent
-// instructions between two dependent ones; with four the VALU reached only
-// about 91 % of its peak (measurement in docs/benchmarks.md#fma).
+// values (8 values per thread).
 // Source: Guerreiro et al. (HPCA 2018), ported to HIP and adapted.
 // Details: docs/benchmarks.md#fma
 // Interface: docs/benchmark_contract.md
@@ -58,7 +56,7 @@ __device__ __forceinline__ uint16_t mad<uint16_t>(uint16_t a, uint16_t b, uint16
     return (uint16_t)((unsigned)a * (unsigned)b + (unsigned)c);
 }
 
-static const int CHAINS = 8;   // independent chains per thread
+static const int CHAINS = 4;   // independent chains per thread, as in Guerreiro et al.
 
 // Register type of one chain: two packed values for fp32 and fp16 (the VALU has
 // packed multiply-adds for both), one value otherwise.
@@ -67,15 +65,6 @@ template <> struct Lane<float> {
     typedef float type __attribute__((vector_size(8))); static constexpr int n = 2; };
 template <> struct Lane<_Float16> {
     typedef _Float16 type __attribute__((vector_size(4))); static constexpr int n = 2; };
-// int8: the VALU has no 8-bit multiply-add. Each chain holds two values in a
-// vector of two 16-bit integers (multiply and add on 16-bit lanes; vector
-// arithmetic is not promoted to int, so unsigned wrap-around applies). The low
-// 8 bits of the 16-bit result equal the 8-bit result, so the values are the
-// same modulo 256. With uint8_t chains the compiler packs four chains into one
-// 32-bit register and spends about three shift/or/perm instructions per
-// multiply-add on unpacking and repacking (33 % of the peak).
-template <> struct Lane<uint8_t> {
-    typedef uint16_t type __attribute__((vector_size(4))); static constexpr int n = 2; };
 
 // Value with all lanes set to x
 template <typename T>
@@ -264,7 +253,7 @@ static const char* const PRECISIONS[] = {"fp64", "fp32", "fp16", "int64", "int32
 
 int main(int argc, char** argv) {
     double duration = 0;
-    long N = 31250;                         // = --iterations
+    long N = 62500;                         // = --iterations
     const char* precision = "fp64";
     bool check = false, have_duration = false, have_ops = false, have_prec = false;
     CommonOptions common;                          // --blocks etc. (common/bench.h)
