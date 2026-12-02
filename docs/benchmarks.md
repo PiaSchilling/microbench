@@ -504,7 +504,7 @@ benchmark (Uwe's divide, sqrt, exp, log, sin loops) via `--op`.
 
 **Kernel.** Access as in `cached_read`: four independent 16-byte reads per thread and iteration,
 one in each quarter of a buffer shared by all blocks; `--working_set_bytes` selects L1, L2, LLC or
-HBM. Every loaded value (2 per read in fp64, 4 in fp32, so 8 or 16 independent values per thread
+HBM (sizes as in `cached_read`: 16 KiB, 2 MiB, 64 MiB; HBM: 4 GiB as in `read`, the upper limit). Every loaded value (2 per read in fp64, 4 in fp32, so 8 or 16 independent values per thread
 and iteration) gets `--ops_per_element` operations; the loop over the operations is outside, the
 loop over the values inside, so the values form independent chains. The processed values are
 summed (one add per value, not counted); block 0 writes the sum of its last iteration for the

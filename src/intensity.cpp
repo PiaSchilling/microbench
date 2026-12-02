@@ -13,7 +13,7 @@
 // param.op=fma|fma, div, sqrt, exp, sin, log|Operation applied to every loaded value (fma = multiply-add on the VALU; the others are special functions)
 // param.ops_per_element=0|0 ... 10000000|Operations per loaded value; 0 = reading only (memory-bound), large = compute-bound. Arithmetic intensity (fma) = 2 x ops_per_element / bytes per value
 // param.precision=fp64|see precisions|Data type of the values and the computation
-// param.working_set_bytes=16384|power of two, >= 16384, <= 1073741824|Size of the shared buffer; selects the memory level (L1 32 KiB per CU, L2 4 MiB per XCD, LLC 256 MiB, above: HBM)
+// param.working_set_bytes=16384|power of two, >= 16384, <= 4294967296|Size of the shared buffer; selects the memory level (L1 32 KiB per CU, L2 4 MiB per XCD, LLC 256 MiB; HBM: 4 GiB as in read, much larger than the LLC)
 // param.iterations=1000|>= 1|Loop iterations per thread and launch (4 reads of 16 B each); with ops_per_element it sets the launch length
 // param.blocks=auto|auto or 1 ... 1048576|Number of thread blocks (256 threads each); auto = 128 per CU, fills the GPU. Fewer blocks leave wave slots or whole CUs idle (228 = one block per CU on the MI300A)
 //
@@ -108,6 +108,7 @@ __global__ void intensity(const Pack<T>* __restrict__ buf, unsigned quarter, int
     constexpr int V = SLICES * P;               // values per thread and iteration
 
     // addressing as in cached_read: 32-bit byte offsets from four base pointers
+    // (a quarter is at most 1 GiB, so the offsets fit in 32 bits)
     const char* p0 = (const char*)buf;
     const char* p1 = p0 + (size_t)quarter * PACK_BYTES;
     const char* p2 = p1 + (size_t)quarter * PACK_BYTES;
@@ -115,6 +116,18 @@ __global__ void intensity(const Pack<T>* __restrict__ buf, unsigned quarter, int
     const unsigned mask = quarter * PACK_BYTES - 1;      // quarter = packs / 4, a power of two
     const unsigned off0 = block_start(blockIdx.x) + threadIdx.x * PACK_BYTES;
     T acc = 0, last = 0;
+
+    // b and bi in vector registers: a multiply-add can take only one scalar
+    // operand (a); without the empty asm the compiler copies b and bi from scalar
+    // to vector registers again in every pass of the inner loop (3 extra VALU
+    // instructions per 16 multiply-adds, about 20 % less throughput).
+    T bv = b, biv = bi;
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("" : "+v"(bv), "+v"(biv));
+#endif
+    // Loop counters count down to 0: a 64-bit comparison with 0 is a scalar
+    // instruction; k + 1 < nops would be a vector compare in every pass.
+    const long pairs = nops >> 1;
 
     #pragma unroll 1
     for (int it = 0; it < iters; ++it) {
@@ -134,15 +147,15 @@ __global__ void intensity(const Pack<T>* __restrict__ buf, unsigned quarter, int
         // so the V values form independent chains
         if constexpr (OP == OP_FMA) {
             #pragma unroll 1
-            for (long k = 0; k + 1 < nops; k += 2) {
+            for (long k = pairs; k != 0; --k) {
                 #pragma unroll
-                for (int e = 0; e < V; ++e) x[e] = fma(x[e], a, b);
+                for (int e = 0; e < V; ++e) x[e] = fma(x[e], a, bv);
                 #pragma unroll
-                for (int e = 0; e < V; ++e) x[e] = fma(x[e], ai, bi);
+                for (int e = 0; e < V; ++e) x[e] = fma(x[e], ai, biv);
             }
             if (nops & 1) {
                 #pragma unroll
-                for (int e = 0; e < V; ++e) x[e] = fma(x[e], a, b);
+                for (int e = 0; e < V; ++e) x[e] = fma(x[e], a, bv);
             }
         } else {
             if (nops > 0) {
@@ -150,7 +163,7 @@ __global__ void intensity(const Pack<T>* __restrict__ buf, unsigned quarter, int
                 #pragma unroll
                 for (int e = 0; e < V; ++e) { y[e] = x[e]; x[e] = 0; }
                 #pragma unroll 1
-                for (long k = 0; k < nops; ++k) {
+                for (long k = nops; k != 0; --k) {
                     #pragma unroll
                     for (int e = 0; e < V; ++e) { y[e] += d; x[e] += special<OP>(y[e], a); }
                 }
@@ -371,7 +384,7 @@ int main(int argc, char** argv) {
             g.precision = val;
         } else if (!strcmp(key, "--working_set_bytes")) {
             seen = &have_ws;
-            valid = parse_ull(val, &g.ws) && g.ws >= 16384 && g.ws <= (1ULL << 30) && (g.ws & (g.ws - 1)) == 0;
+            valid = parse_ull(val, &g.ws) && g.ws >= 16384 && g.ws <= (1ULL << 32) && (g.ws & (g.ws - 1)) == 0;
         } else if (!strcmp(key, "--iterations")) {
             seen = &have_iters;
             valid = parse_ull(val, &iters_arg) && iters_arg >= 1 && iters_arg <= 1000000000ULL;
