@@ -4,7 +4,7 @@
 // component=GPU/Memory/LDS
 // description=Independent 16-byte writes to the LDS (ds_write_b128), consecutive addresses per wavefront, no bank conflicts; LDS write bandwidth
 // tags=lds;bandwidth;write-only
-// version=0.1.0
+// version=0.2.0
 // extra_build_flags=
 //
 // # param.<name>=<default>|<valid values>|<effect>
@@ -24,9 +24,11 @@
 // is only written by one thread, so the final content is defined (with moving
 // addresses, wavefronts at different iterations would race for the same element).
 // The written value changes in every iteration (four adds per thread and
-// iteration), so the stored bits keep changing. An empty asm statement with a
-// memory clobber after the stores keeps the compiler from dropping or merging
-// stores that are never read inside the loop; it emits no instruction.
+// iteration), so the stored bits keep changing; two register sets are written in
+// turn, so the adds never change registers that pending writes still read. An
+// empty asm statement with a memory clobber after the stores keeps the compiler
+// from dropping or merging stores that are never read inside the loop; it emits
+// no instruction.
 // After the loop every thread reads back its four elements of the last iteration
 // for the verification. Theoretical peak 128 B per clock and CU, as for reads.
 // Source: own implementation, counterpart of shared_read.
@@ -57,23 +59,44 @@ __global__ void lds_write(unsigned* out, int iters)
 {
     __shared__ uint4 buf[ELEMS];
     const unsigned tid = threadIdx.x;
-    uint4 w = start_value(tid);
+    // Iteration it writes start + (it + 1) x increment. Two register sets in turn
+    // (ping-pong): wa for even, wb for odd iterations, each advanced by two
+    // increments. While the writes of one set still read its registers, the adds
+    // change the other set; with one set the adds of the next iteration had to
+    // wait until the four writes had taken their data (LDS only 61 % busy).
+    const uint4 s0 = start_value(tid);
+    uint4 wa = make_uint4(s0.x + INC0, s0.y + INC1, s0.z + INC2, s0.w + INC3);
+    uint4 wb = make_uint4(wa.x + INC0, wa.y + INC1, wa.z + INC2, wa.w + INC3);
+    const unsigned D0 = 2 * INC0, D1 = 2 * INC1, D2 = 2 * INC2, D3 = 2 * INC3;
 
     #pragma unroll 1
-    for (int it = 0; it < iters; ++it) {
-        // new value: four adds (the stored bits change in every iteration)
-        w.x += INC0; w.y += INC1; w.z += INC2; w.w += INC3;
+    for (int it = 0; it + 1 < iters; it += 2) {
         // four writes at constant offsets (0, 4, 8, 12 KiB); a wavefront writes 64
         // consecutive elements per slice
-        buf[tid] = w;
-        buf[tid + THREADS] = w;
-        buf[tid + 2 * THREADS] = w;
-        buf[tid + 3 * THREADS] = w;
+        buf[tid] = wa;
+        buf[tid + THREADS] = wa;
+        buf[tid + 2 * THREADS] = wa;
+        buf[tid + 3 * THREADS] = wa;
         // empty asm with a memory clobber: the compiler must assume that memory is
         // read here, so every store of every iteration stays; no instruction emitted.
 #if defined(__HIP_DEVICE_COMPILE__)
         asm volatile("" ::: "memory");
 #endif
+        wa.x += D0; wa.y += D1; wa.z += D2; wa.w += D3;
+        buf[tid] = wb;
+        buf[tid + THREADS] = wb;
+        buf[tid + 2 * THREADS] = wb;
+        buf[tid + 3 * THREADS] = wb;
+#if defined(__HIP_DEVICE_COMPILE__)
+        asm volatile("" ::: "memory");
+#endif
+        wb.x += D0; wb.y += D1; wb.z += D2; wb.w += D3;
+    }
+    if (iters & 1) {                 // odd count: the last iteration writes wa
+        buf[tid] = wa;
+        buf[tid + THREADS] = wa;
+        buf[tid + 2 * THREADS] = wa;
+        buf[tid + 3 * THREADS] = wa;
     }
     __syncthreads();
 
