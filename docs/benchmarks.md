@@ -50,8 +50,11 @@ output gives it. Sweep runs in `config/runs.cfg` are named after the Level 1 run
 ## fma
 
 **Kernel.** Based on Guerreiro et al. (HPCA 2018, `computeKernel.cu`), ported to HIP. Each
-thread loads one value, runs four independent chains of `--iterations` multiply-adds and
-stores the sum. Accounting: 8 operations per iteration and thread. `--iterations` only sets the
+thread loads one value, runs eight independent chains of `--iterations` multiply-adds and
+stores the sum. fp32 and fp16 use explicit two-element vectors, so each chain holds two values
+and every instruction is a packed multiply-add (`v_pk_fma_f32`, `v_pk_fma_f16`). Accounting:
+2 operations per multiply-add; per iteration and thread 16 operations (fp64, integers) or 32
+(fp32, fp16). `--iterations` only sets the
 length of one launch; it is not an intensity knob (one load and one store per thread and launch,
 so small values make the run launch-bound, not memory-bound).
 
@@ -71,11 +74,20 @@ because C++ promotes them to signed `int` (65535 × 65535 would overflow → und
 
 **Not included.** bf16 (no native VALU arithmetic on gfx942).
 
-**Known behaviour.** fp32 and fp16 use packed instructions (two values per lane). int64 has no
-native multiply-add; the compiler emits three instructions, and the VALU utilization counter
-exceeds 100 %.
+**Known behaviour.** int64 has no native multiply-add; the compiler emits three instructions,
+and the VALU utilization counter exceeds 100 %.
 
-**History.** 0.7.0 (2026-12-02): `--ops_per_element` renamed to `--iterations` (same name as in
+**Why eight chains (0.8.0).** With four chains (Guerreiro's kernel) fp64 reached 44.3 TFLOP/s at
+1665 MHz, 91 % of the peak at that clock (228 CUs × 128 FLOP/clock). The `intensity` benchmark
+with eight independent values per thread reached 46.4 TFLOP/s at 1602 MHz, 99 % (both 752 W,
+2026-12-02). With four chains a dependent multiply-add follows after four instructions, which is
+not enough to hide its latency. Loop counters count down to 0, so the loop condition is a scalar
+instruction. fp32/fp16 are packed explicitly instead of relying on the compiler.
+
+**History.** 0.8.0 (2026-12-02): eight chains instead of four, explicit packing for fp32/fp16,
+loop counters count down; default `--iterations` 500000 (keeps the launch length about the same,
+since each iteration does twice the work). Results before 0.8.0 are about 9 % below the peak.
+0.7.0 (2026-12-02): `--ops_per_element` renamed to `--iterations` (same name as in
 `mfma`, `smfma`, `cached_read`, `shared_read`); JSON field `e_ops_per_element` → `e_loop_iterations`.
 
 ## mfma

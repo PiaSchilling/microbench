@@ -2,28 +2,33 @@
 // benchmark=fma
 // level=1
 // component=GPU/Compute/VALU
-// description=Four independent FMA chains per thread with bounded, changing values; compute pole of the design space
+// description=Eight independent FMA chains per thread (fp32/fp16: eight packed chains of two values) with bounded, changing values; compute pole of the design space
 // tags=compute-bound;valu
-// version=0.7.0
+// version=0.8.0
 // precisions=fp64,fp32,fp16,int64,int32,int16,int8
 // extra_build_flags=
 //
 // # param.<name>=<default>|<valid values>|<effect>
 // param.duration=required|> 0 (seconds)|Length of the timed loop
-// param.iterations=1000000|>= 1|Multiply-adds per chain and thread; sets the length of one launch. Not an intensity knob: each thread loads and stores one element per launch, so small values make the run launch-bound, not memory-bound (intensity sweep: benchmark intensity)
+// param.iterations=500000|>= 1|Multiply-adds per chain and thread; sets the length of one launch. Not an intensity knob: each thread loads and stores one element per launch, so small values make the run launch-bound, not memory-bound (intensity sweep: benchmark intensity)
 // param.precision=fp64|see precisions|Data type of the computation (integers are unsigned)
 // param.blocks=auto|auto or 1 ... 1048576|Number of thread blocks (256 threads each); auto = 8 per CU (8 x 256 threads = 32 wavefronts per CU, all wave slots resident), fills the GPU (Level 1). Fewer blocks leave wave slots or whole CUs idle (Level 2 parallelism sweep; 228 = one block per CU on the MI300A)
 //
 // # Expectations (profile mode). To be confirmed with a disassembly (--save-temps)
 // # before they are enabled: the compiler may emit v_fmac_* instead of v_fma_*.
 // # expect_isa.fp64=v_fma_f64
-// # expect_isa.fp32=v_fma_f32
+// # expect_isa.fp32=v_pk_fma_f32
+// # expect_isa.fp16=v_pk_fma_f16
 // expect_counters=
 // ---- end metadata ----
 //
-// fma: every thread runs four independent chains of multiply-adds on values in
+// fma: every thread runs eight independent chains of multiply-adds on values in
 // registers; no memory traffic inside the loop. Measures peak VALU throughput
-// per precision (compute corner of the design space).
+// per precision (compute corner of the design space). fp32 and fp16 use explicit
+// two-element vectors, so every instruction is a packed multiply-add on two
+// values (16 values per thread). Eight chains keep eight independent
+// instructions between two dependent ones; with four the VALU reached only
+// about 91 % of its peak (measurement in docs/benchmarks.md#fma).
 // Source: Guerreiro et al. (HPCA 2018), ported to HIP and adapted.
 // Details: docs/benchmarks.md#fma
 // Interface: docs/benchmark_contract.md
@@ -51,39 +56,74 @@ __device__ __forceinline__ uint16_t mad<uint16_t>(uint16_t a, uint16_t b, uint16
     return (uint16_t)((unsigned)a * (unsigned)b + (unsigned)c);
 }
 
-// N multiply-adds per chain in total, as before (accounting: 8 operations per
-// iteration and thread). a, b, ai, bi are only used for floating-point types.
+static const int CHAINS = 8;   // independent chains per thread
+
+// Register type of one chain: two packed values for fp32 and fp16 (the VALU has
+// packed multiply-adds for both), one value otherwise.
+template <typename T> struct Lane { typedef T type; static constexpr int n = 1; };
+template <> struct Lane<float> {
+    typedef float type __attribute__((vector_size(8))); static constexpr int n = 2; };
+template <> struct Lane<_Float16> {
+    typedef _Float16 type __attribute__((vector_size(4))); static constexpr int n = 2; };
+
+// Value with all lanes set to x
+template <typename T>
+__device__ __forceinline__ typename Lane<T>::type splat(T x) {
+    typename Lane<T>::type v;
+    if constexpr (Lane<T>::n == 1) v = x;
+    else for (int l = 0; l < Lane<T>::n; ++l) v[l] = x;
+    return v;
+}
+
+// N multiply-adds per value in total (accounting: 2 operations per multiply-add,
+// CHAINS x Lane<T>::n values per thread). a, b, ai, bi are only used for
+// floating-point types.
 template <typename T>
 __global__ void arith(const T* A, T* B, long N, T a, T b, T ai, T bi) {
+    typedef typename Lane<T>::type V;
+    constexpr int L = Lane<T>::n;
     size_t threadId = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
 
-    T r0, r1, r2, r3;
-    r0 = A[threadId];
-    r1 = r0 + (T)1;
-    r2 = r0 + (T)2;
-    r3 = r0 + (T)3;
+    // start values r0, r0+1, r0+2, ... (one per value)
+    const T r0 = A[threadId];
+    V r[CHAINS];
+#pragma unroll
+    for (int c = 0; c < CHAINS; ++c) {
+        if constexpr (L == 1) r[c] = r0 + (T)c;
+        else for (int l = 0; l < L; ++l) r[c][l] = r0 + (T)(c * L + l);
+    }
 
+    // Loop counters count down to 0: a 64-bit comparison with 0 is a scalar
+    // instruction (a comparison "less than" would be a vector instruction).
     if constexpr (std::is_integral<T>::value) {
-#pragma unroll 4
-        for (long i = 0; i < N; i++) {
-            r0 = mad(r0, r0, r0);
-            r1 = mad(r1, r1, r1);
-            r2 = mad(r2, r2, r2);
-            r3 = mad(r3, r3, r3);
+#pragma unroll 1
+        for (long i = N; i != 0; --i) {
+#pragma unroll
+            for (int c = 0; c < CHAINS; ++c) r[c] = mad(r[c], r[c], r[c]);
         }
     } else {
         // pairs of FMAs that undo each other: values stay bounded and change
-#pragma unroll 2
-        for (long i = 0; i + 1 < N; i += 2) {
-            r0 = mad(r0, a, b);   r1 = mad(r1, a, b);   r2 = mad(r2, a, b);   r3 = mad(r3, a, b);
-            r0 = mad(r0, ai, bi); r1 = mad(r1, ai, bi); r2 = mad(r2, ai, bi); r3 = mad(r3, ai, bi);
+        const V av = splat(a), bv = splat(b), aiv = splat(ai), biv = splat(bi);
+#pragma unroll 1
+        for (long i = N >> 1; i != 0; --i) {
+#pragma unroll
+            for (int c = 0; c < CHAINS; ++c) r[c] = r[c] * av + bv;
+#pragma unroll
+            for (int c = 0; c < CHAINS; ++c) r[c] = r[c] * aiv + biv;
         }
         if (N & 1) {              // odd N: one more step, so the total stays N
-            r0 = mad(r0, a, b);   r1 = mad(r1, a, b);   r2 = mad(r2, a, b);   r3 = mad(r3, a, b);
+#pragma unroll
+            for (int c = 0; c < CHAINS; ++c) r[c] = r[c] * av + bv;
         }
     }
 
-    B[threadId] = r0 + r1 + r2 + r3;
+    T sum = 0;
+#pragma unroll
+    for (int c = 0; c < CHAINS; ++c) {
+        if constexpr (L == 1) sum += r[c];
+        else for (int l = 0; l < L; ++l) sum += r[c][l];
+    }
+    B[threadId] = sum;
 }
 
 // ---------------------------------------------------------------------------
@@ -169,9 +209,9 @@ static int run(double duration, long N, const char* precision, unsigned long lon
         if (bad) fprintf(stderr, "fma: verification failed: %zu of %zu results not finite\n", bad, total);
     }
 
-    // 4 multiply-adds per iteration, 2 operations each (mul + add).
+    // CHAINS x lanes multiply-adds per iteration, 2 operations each (mul + add).
     // For integers these are nominal operations, not necessarily 2 instructions.
-    const double a_gflop = (double)launches * total * N * 8 / 1e9;
+    const double a_gflop = (double)launches * total * N * CHAINS * Lane<T>::n * 2 / 1e9;
     const double a_gbyte = (double)launches * total * 2 * sizeof(T) / 1e9;   // 1 load + 1 store
     const double a_intensity = a_gflop / a_gbyte;
 
@@ -207,7 +247,7 @@ static const char* const PRECISIONS[] = {"fp64", "fp32", "fp16", "int64", "int32
 
 int main(int argc, char** argv) {
     double duration = 0;
-    long N = 1000000;                       // = --iterations
+    long N = 500000;                        // = --iterations
     const char* precision = "fp64";
     bool check = false, have_duration = false, have_ops = false, have_prec = false;
     CommonOptions common;                          // --blocks etc. (common/bench.h)
