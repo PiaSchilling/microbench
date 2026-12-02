@@ -31,24 +31,8 @@
 // Details: docs/benchmarks.md#copy
 // Interface: docs/benchmark_contract.md
 
-#include <hip/hip_runtime.h>
-#include <cerrno>
-#include <chrono>
-#include <cmath>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
+#include "common/bench.h"
 #include <vector>
-
-#define HIP_CHECK(call)                                                        \
-    do {                                                                       \
-        hipError_t e_ = (call);                                                \
-        if (e_ != hipSuccess) {                                                \
-            fprintf(stderr, "HIP error: %s (%s:%d)\n",                         \
-                    hipGetErrorString(e_), __FILE__, __LINE__);                \
-            exit(1);                                                           \
-        }                                                                      \
-    } while (0)
 
 static const int THREADS = 256;
 static const int BLOCKS_PER_CU = 128;                        // as in read / write / gather
@@ -88,53 +72,11 @@ __global__ void copy_kernel(const uint4* a, uint4* b, unsigned nbytes, unsigned 
     }
 }
 
-using mono_clock = std::chrono::steady_clock;  // CLOCK_MONOTONIC on Linux
-using unix_clock = std::chrono::system_clock;  // Unix time
-
-static long long mono_ns(mono_clock::time_point t) {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
-}
-static double unix_s(unix_clock::time_point t) {
-    return std::chrono::duration<double>(t.time_since_epoch()).count();
-}
-
-static bool parse_double(const char* s, double* out) {
-    char* end;
-    errno = 0;
-    double v = strtod(s, &end);
-    if (errno || end == s || *end != '\0' || !std::isfinite(v)) return false;
-    *out = v;
-    return true;
-}
-
-static bool parse_ull(const char* s, unsigned long long* out) {
-    char* end;
-    errno = 0;
-    if (*s == '-') return false;
-    unsigned long long v = strtoull(s, &end, 10);
-    if (errno || end == s || *end != '\0') return false;
-    *out = v;
-    return true;
-}
-
-// --blocks: "auto" (stored as 0) = the Level 1 grid of the benchmark, or a block count
-static const unsigned long long MAX_BLOCKS = 1ULL << 20;
-static bool parse_blocks(const char* s, unsigned long long* out) {
-    if (!strcmp(s, "auto")) { *out = 0; return true; }
-    char* end;
-    errno = 0;
-    if (*s == '-') return false;
-    unsigned long long v = strtoull(s, &end, 10);
-    if (errno || end == s || *end != '\0' || v < 1 || v > MAX_BLOCKS) return false;
-    *out = v;
-    return true;
-}
-
 int main(int argc, char** argv) {
     double duration = 0;
     unsigned long long ws = 4ULL << 30;
-    bool check = false, have_duration = false, have_ws = false, have_blocks = false;
-    unsigned long long blocks_arg = 0;             // --blocks auto
+    bool check = false, have_duration = false, have_ws = false;
+    CommonOptions common;                          // --blocks etc. (common/bench.h)
 
     // ---- arguments (contract section 4) ----
     for (int i = 1; i < argc; ++i) {
@@ -150,9 +92,9 @@ int main(int argc, char** argv) {
         } else if (!strcmp(key, "--working_set_bytes")) {
             seen = &have_ws;
             valid = parse_ull(val, &ws) && ws >= 32768 && ws <= (1ULL << 32) && ws % (2 * ELEM_BYTES) == 0;
-        } else if (!strcmp(key, "--blocks")) {
-            seen = &have_blocks;
-            valid = parse_blocks(val, &blocks_arg);
+        } else if (int r = common_option("copy", key, val, &common)) {
+            if (r < 0) return 1;
+            continue;
         } else {
             fprintf(stderr, "copy: unknown option %s\n", key);
             return 1;
@@ -171,9 +113,8 @@ int main(int argc, char** argv) {
     hipDeviceProp_t prop;
     HIP_CHECK(hipGetDeviceProperties(&prop, 0));
     char pci[32];
-    snprintf(pci, sizeof pci, "%04x:%02x:%02x.0",
-             (unsigned)prop.pciDomainID, (unsigned)prop.pciBusID, (unsigned)prop.pciDeviceID);
-    const unsigned blocks = blocks_arg ? (unsigned)blocks_arg : BLOCKS_PER_CU * (unsigned)prop.multiProcessorCount;
+    pci_bus_id(prop, pci, sizeof pci);
+    const unsigned blocks = grid_blocks(common, BLOCKS_PER_CU * (unsigned)prop.multiProcessorCount);
     const unsigned long long g = (unsigned long long)blocks * THREADS;
     const unsigned long long n = ws / (2 * ELEM_BYTES);               // elements per array
     // Copies per launch: large working sets every element once; small ones (cache

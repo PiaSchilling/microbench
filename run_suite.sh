@@ -628,6 +628,9 @@ prepare() {
         copied[$b]=1
         cp -- "$SRC_DIR/$b.cpp" "$RESDIR/config/src/"
     done
+    if [[ -d $SRC_DIR/common ]]; then                # shared header of the benchmarks
+        cp -R -- "$SRC_DIR/common" "$RESDIR/config/src/"
+    fi
     : >"$RESDIR/results.jsonl"
 }
 

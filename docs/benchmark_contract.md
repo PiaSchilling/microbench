@@ -23,6 +23,7 @@ suite/
     docs/                      all documentation, including per-benchmark docs
     src/
         <name>.cpp             one file per benchmark: metadata block (Section 3) + source
+        common/bench.h         host-side helpers shared by all benchmarks (no device code)
     build/                     built binaries (generated, not versioned)
     tools/
         sampler.c              telemetry sampler (Section 13)
@@ -36,7 +37,7 @@ suite/
     tests/                     tests of wrapper and build script with mock benchmarks (no GPU needed)
 ```
 
-- A benchmark is exactly one file. `<name>` is the benchmark name used in the run config and the name of the built binary.
+- A benchmark is exactly one file plus the shared header `src/common/bench.h` (included as `#include "common/bench.h"`, found relative to the source file, no extra build flag). The header contains only host code (error checking, clocks, argument parsing, device information, common options); kernels stay in the benchmark file. `<name>` is the benchmark name used in the run config and the name of the built binary.
 - Documentation is kept out of `src/` so that only what is needed to build and run is shipped with the benchmarks.
 - The wrapper reads the metadata from the source at runtime, so `src/` must be present on the system (it is anyway, since benchmarks are built there).
 
@@ -126,6 +127,7 @@ Rules:
 - A parameter that selects the precision is always called `--precision`.
 - Unknown arguments, missing values or invalid values: error message on stderr, exit code 1.
 - `--check`: validate all arguments and exit with 0 (valid) or 1 (invalid). No GPU access, no stdout output. Must work on a login node.
+- **Common options:** options that only change the launch configuration or the input data (not the kernel code) have the same name, valid values and error messages in every benchmark that supports them; they are handled by `src/common/bench.h`. Currently: `--blocks auto|N` (number of thread blocks; `auto` = the benchmark's own grid, documented in its metadata). Each benchmark still documents the option in its own metadata (`param.<name>`).
 - **Device selection:** the wrapper sets `HIP_VISIBLE_DEVICES=<n>` for each benchmark process. The benchmark only sees this one GPU and always uses device 0. Benchmarks contain no device selection code. This also enables parallel execution on several GPUs later (one process per GPU).
 - The benchmark does not know the wrapper mode. Modes only change what the wrapper passes and does around the run.
 

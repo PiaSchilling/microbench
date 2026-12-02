@@ -30,26 +30,10 @@
 // Details: docs/benchmarks.md#gather
 // Interface: docs/benchmark_contract.md
 
-#include <hip/hip_runtime.h>
+#include "common/bench.h"
 #include <algorithm>
-#include <cerrno>
-#include <chrono>
-#include <cmath>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <random>
 #include <vector>
-
-#define HIP_CHECK(call)                                                        \
-    do {                                                                       \
-        hipError_t e_ = (call);                                                \
-        if (e_ != hipSuccess) {                                                \
-            fprintf(stderr, "HIP error: %s (%s:%d)\n",                         \
-                    hipGetErrorString(e_), __FILE__, __LINE__);                \
-            exit(1);                                                           \
-        }                                                                      \
-    } while (0)
 
 static const int THREADS = 256;
 static const int BLOCKS_PER_CU = 128;                        // as in read / reuse
@@ -80,35 +64,6 @@ __global__ void gather(const uint4* t, const unsigned int* idx, uint4* a,
         if (pos >= n) pos -= n;
     }
     a[tid] = s;                                // contiguous store, prevents dead-code elimination
-}
-
-using mono_clock = std::chrono::steady_clock;  // CLOCK_MONOTONIC on Linux
-using unix_clock = std::chrono::system_clock;  // Unix time
-
-static long long mono_ns(mono_clock::time_point t) {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
-}
-static double unix_s(unix_clock::time_point t) {
-    return std::chrono::duration<double>(t.time_since_epoch()).count();
-}
-
-static bool parse_double(const char* s, double* out) {
-    char* end;
-    errno = 0;
-    double v = strtod(s, &end);
-    if (errno || end == s || *end != '\0' || !std::isfinite(v)) return false;
-    *out = v;
-    return true;
-}
-
-static bool parse_ull(const char* s, unsigned long long* out) {
-    char* end;
-    errno = 0;
-    if (*s == '-') return false;
-    unsigned long long v = strtoull(s, &end, 10);
-    if (errno || end == s || *end != '\0') return false;
-    *out = v;
-    return true;
 }
 
 int main(int argc, char** argv) {
@@ -164,8 +119,7 @@ int main(int argc, char** argv) {
     hipDeviceProp_t prop;
     HIP_CHECK(hipGetDeviceProperties(&prop, 0));
     char pci[32];
-    snprintf(pci, sizeof pci, "%04x:%02x:%02x.0",
-             (unsigned)prop.pciDomainID, (unsigned)prop.pciBusID, (unsigned)prop.pciDeviceID);
+    pci_bus_id(prop, pci, sizeof pci);
     const unsigned blocks = BLOCKS_PER_CU * (unsigned)prop.multiProcessorCount;
     const unsigned long long g = (unsigned long long)blocks * THREADS;
     // Accesses per launch: large tables every element once; small tables (cache

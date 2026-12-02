@@ -28,25 +28,9 @@
 // Details: docs/benchmarks.md#fma
 // Interface: docs/benchmark_contract.md
 
-#include <hip/hip_runtime.h>
-#include <cerrno>
-#include <chrono>
-#include <cmath>
+#include "common/bench.h"
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <type_traits>
-
-#define HIP_CHECK(call)                                                        \
-    do {                                                                       \
-        hipError_t e_ = (call);                                                \
-        if (e_ != hipSuccess) {                                                \
-            fprintf(stderr, "HIP error: %s (%s:%d)\n",                         \
-                    hipGetErrorString(e_), __FILE__, __LINE__);                \
-            exit(1);                                                           \
-        }                                                                      \
-    } while (0)
 
 // ---------------------------------------------------------------------------
 // Kernel
@@ -106,17 +90,6 @@ __global__ void arith(const T* A, T* B, long N, T a, T b, T ai, T bi) {
 // Host
 // ---------------------------------------------------------------------------
 
-using mono_clock = std::chrono::steady_clock;  // CLOCK_MONOTONIC on Linux
-using unix_clock = std::chrono::system_clock;  // Unix time
-
-static long long mono_ns(mono_clock::time_point t) {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
-}
-
-static double unix_s(unix_clock::time_point t) {
-    return std::chrono::duration<double>(t.time_since_epoch()).count();
-}
-
 // Input values. Floats: 0.5 ... 1.5. Integers: pseudo-random values
 // (casting 0.5...1.5 to an integer would give only 0 and 1).
 template <typename T>
@@ -139,8 +112,7 @@ static int run(double duration, long N, const char* precision, unsigned long lon
     hipDeviceProp_t prop;
     HIP_CHECK(hipGetDeviceProperties(&prop, 0));
     char pci[32];
-    snprintf(pci, sizeof pci, "%04x:%02x:%02x.0",
-             (unsigned)prop.pciDomainID, (unsigned)prop.pciBusID, (unsigned)prop.pciDeviceID);
+    pci_bus_id(prop, pci, sizeof pci);
 
     const int threads = 256;
     const int blocks = blocks_arg ? (int)blocks_arg : BLOCKS_PER_CU * prop.multiProcessorCount;
@@ -233,43 +205,12 @@ static int run(double duration, long N, const char* precision, unsigned long lon
 
 static const char* const PRECISIONS[] = {"fp64", "fp32", "fp16", "int64", "int32", "int16", "int8"};
 
-static bool parse_double(const char* s, double* out) {
-    char* end;
-    errno = 0;
-    double v = strtod(s, &end);
-    if (errno || end == s || *end != '\0' || !std::isfinite(v)) return false;
-    *out = v;
-    return true;
-}
-
-static bool parse_long(const char* s, long* out) {
-    char* end;
-    errno = 0;
-    long v = strtol(s, &end, 10);
-    if (errno || end == s || *end != '\0') return false;
-    *out = v;
-    return true;
-}
-
-// --blocks: "auto" (stored as 0) = the Level 1 grid of the benchmark, or a block count
-static const unsigned long long MAX_BLOCKS = 1ULL << 20;
-static bool parse_blocks(const char* s, unsigned long long* out) {
-    if (!strcmp(s, "auto")) { *out = 0; return true; }
-    char* end;
-    errno = 0;
-    if (*s == '-') return false;
-    unsigned long long v = strtoull(s, &end, 10);
-    if (errno || end == s || *end != '\0' || v < 1 || v > MAX_BLOCKS) return false;
-    *out = v;
-    return true;
-}
-
 int main(int argc, char** argv) {
     double duration = 0;
     long N = 1000000;                       // = ops_per_element
     const char* precision = "fp64";
-    bool check = false, have_duration = false, have_ops = false, have_prec = false, have_blocks = false;
-    unsigned long long blocks_arg = 0;             // --blocks auto
+    bool check = false, have_duration = false, have_ops = false, have_prec = false;
+    CommonOptions common;                          // --blocks etc. (common/bench.h)
 
     for (int i = 1; i < argc; ++i) {
         const char* key = argv[i];
@@ -294,13 +235,9 @@ int main(int argc, char** argv) {
             if (have_prec) { fprintf(stderr, "fma: --precision given twice\n"); return 1; }
             have_prec = true;
             precision = val;
-        } else if (!strcmp(key, "--blocks")) {
-            if (have_blocks) { fprintf(stderr, "fma: --blocks given twice\n"); return 1; }
-            have_blocks = true;
-            if (!parse_blocks(val, &blocks_arg)) {
-                fprintf(stderr, "fma: --blocks must be auto or an integer between 1 and 1048576 (got '%s')\n", val);
-                return 1;
-            }
+        } else if (int r = common_option("fma", key, val, &common)) {
+            if (r < 0) return 1;
+            continue;
         } else {
             fprintf(stderr, "fma: unknown option %s\n", key);
             return 1;
@@ -318,11 +255,11 @@ int main(int argc, char** argv) {
 
     if (check) return 0;                    // arguments valid, no GPU access
 
-    if (!strcmp(precision, "fp64"))  return run<double>(duration, N, "fp64", blocks_arg);
-    if (!strcmp(precision, "fp32"))  return run<float>(duration, N, "fp32", blocks_arg);
-    if (!strcmp(precision, "fp16"))  return run<_Float16>(duration, N, "fp16", blocks_arg);
-    if (!strcmp(precision, "int64")) return run<uint64_t>(duration, N, "int64", blocks_arg);
-    if (!strcmp(precision, "int32")) return run<uint32_t>(duration, N, "int32", blocks_arg);
-    if (!strcmp(precision, "int16")) return run<uint16_t>(duration, N, "int16", blocks_arg);
-    return run<uint8_t>(duration, N, "int8", blocks_arg);
+    if (!strcmp(precision, "fp64"))  return run<double>(duration, N, "fp64", common.blocks);
+    if (!strcmp(precision, "fp32"))  return run<float>(duration, N, "fp32", common.blocks);
+    if (!strcmp(precision, "fp16"))  return run<_Float16>(duration, N, "fp16", common.blocks);
+    if (!strcmp(precision, "int64")) return run<uint64_t>(duration, N, "int64", common.blocks);
+    if (!strcmp(precision, "int32")) return run<uint32_t>(duration, N, "int32", common.blocks);
+    if (!strcmp(precision, "int16")) return run<uint16_t>(duration, N, "int16", common.blocks);
+    return run<uint8_t>(duration, N, "int8", common.blocks);
 }
