@@ -494,6 +494,46 @@ not change the number. Different result: the AMD reference value is distorted by
 counting (4 B counted per 1-byte read) is a separate, questionable but explainable choice (one 4-byte
 bank slot per access, as in the rocprof-compute counter formula), not a bug.
 
+## intensity
+
+**Purpose (Level 2).** Changes one quantity, the arithmetic intensity, so that a run moves from
+the memory pole (`cached_read`, or `read` for HBM) to the compute pole (`fma`) on a chosen memory
+level. The intensity as the knob follows Guerreiro et al. (HPCA 2018); there the occupancy is a
+measured quantity, here `--blocks` sets it as a separate lever. Replaces the planned `sfu`
+benchmark (Uwe's divide, sqrt, exp, log, sin loops) via `--op`.
+
+**Kernel.** Access as in `cached_read`: four independent 16-byte reads per thread and iteration,
+one in each quarter of a buffer shared by all blocks; `--working_set_bytes` selects L1, L2, LLC or
+HBM. Every loaded value (2 per read in fp64, 4 in fp32, so 8 or 16 independent values per thread
+and iteration) gets `--ops_per_element` operations; the loop over the operations is outside, the
+loop over the values inside, so the values form independent chains. The processed values are
+summed (one add per value, not counted); block 0 writes the sum of its last iteration for the
+verification, all other blocks only store if the total equals an impossible value.
+
+**Operations.**
+- `fma`: pairs of multiply-adds that undo each other (`x·a + b`, `x·ai + bi`, as in `fma`);
+  values stay bounded. 2 operations per multiply-add.
+- `div`, `sqrt`, `exp`, `sin`, `log`: `s += f(y)`, `y += d` with `d = 2^-20` (a new argument per
+  call; a chain would run away for exp and converge for sqrt). 1 operation per call; the two adds
+  per call are not counted. Standard (accurate) functions as real code uses them: in fp64 and
+  partly in fp32 these are instruction sequences, not one hardware instruction (check the ISA).
+  `ops_per_element` ≤ 10^7 keeps `y` below about 11, so `exp` cannot overflow in fp32.
+
+**Accounting.** Bytes = bytes read by the threads (as `cached_read`). Intensity of `fma`:
+`2 · ops_per_element / sizeof(T)` (fp64: ops_per_element / 4). Expected ridge point on HBM in fp64:
+about 61.3 TFLOP/s (228 CUs × 128 FLOP/clock × 2.1 GHz) / 5.3 TB/s ≈ 12 FLOP/B, i.e.
+ops_per_element ≈ 46 (on the measured clock and bandwidth, not the nominal ones, it shifts).
+
+**Self-check.** `--ops_per_element 0` should reach the bandwidth of `cached_read` on the same level
+(the added sum costs one VALU add per value); a large value with `--op fma` the throughput of
+`fma` in the same precision (fp32: packed `v_pk_fma_f32`, as in `fma`).
+
+**Verification.** Block 0 against a host reference (same fused multiply-adds, so `fma` is exact;
+special functions with a relative tolerance of 1e-9 in fp64 and 1e-4 in fp32). Skipped
+(`verify_ok = null`) if the host would need more than about 2·10^9 operations.
+
+**Not included (yet).** `--values` (data values), MFMA instead of VALU, fp16.
+
 ## gemm
 
 **Kernel.** Matrix multiplication `C = A * B` on the VALU (no Matrix Cores), blocked or naive.
