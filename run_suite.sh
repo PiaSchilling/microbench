@@ -100,7 +100,7 @@ Options:
   --pause <s>           pause between runs        (default: check ${MODE_PAUSE[check]}, profile ${MODE_PAUSE[profile]}, production ${MODE_PAUSE[production]})
   --repeat <n>          repetitions, run in rounds (default: 1)
   --shuffle [<seed>]    shuffle the order within each round (default seed: $DEFAULT_SEED)
-  --only <l1,l2,...>    run only these labels
+  --only <l1,l2,...>    run only these labels; shell patterns allowed, quoted: --only 'intensity*'
   --device <n>          GPU index, set as HIP_VISIBLE_DEVICES (default: 0)
   --timeout <s>         per-run timeout           (default: duration x $TIMEOUT_FACTOR + $TIMEOUT_OFFSET)
   --sample-interval <ms> telemetry interval       (default: $SAMPLE_INTERVAL; profile/production)
@@ -319,18 +319,34 @@ parse_runs() {
     ((${#RUN_LABEL[@]})) || add_error "$file: no runs defined"
 }
 
-# selects the benchmarks specified via the --only parameter 
+# select_runs: the runs given with --only (labels or shell patterns such as
+# 'intensity*', comma-separated); all runs without --only. A run selected by
+# several entries is taken once.
 select_runs() {
-    local l i
+    local l i found
     local -a want
+    local -A taken=()
     if [[ -z $ONLY ]]; then
         for i in "${!RUN_LABEL[@]}"; do SEL+=("$i"); done
         return
     fi
     IFS=, read -r -a want <<<"$ONLY"
     for l in "${want[@]}"; do
-        if [[ -v LABEL_IDX[$l] ]]; then SEL+=("${LABEL_IDX[$l]}")
-        else add_error "--only: label '$l' not found in $CONFIG"; fi
+        if [[ $l == *[*?[]* ]]; then                 # pattern: all matching labels, in config order
+            found=0
+            for i in "${!RUN_LABEL[@]}"; do
+                # shellcheck disable=SC2053  # $l is a pattern on purpose
+                [[ ${RUN_LABEL[i]} == $l ]] || continue
+                found=1
+                [[ -v taken[$i] ]] || { SEL+=("$i"); taken[$i]=1; }
+            done
+            ((found)) || add_error "--only: pattern '$l' matches no label in $CONFIG"
+        elif [[ -v LABEL_IDX[$l] ]]; then
+            i=${LABEL_IDX[$l]}
+            [[ -v taken[$i] ]] || { SEL+=("$i"); taken[$i]=1; }
+        else
+            add_error "--only: label '$l' not found in $CONFIG"
+        fi
     done
 }
 
