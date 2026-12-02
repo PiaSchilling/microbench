@@ -4,13 +4,14 @@
 // component=GPU/Memory/Bandwidth
 // description=Indirect write t[idx[k]] = value(k) (scatter) of 16-byte elements, independent accesses, no data reads (only the index); strided (address order) or random order of the cache lines; bandwidth of irregular writes per memory level
 // tags=memory-bound;bandwidth;irregular;write
-// version=0.5.0
+// version=0.6.0
 // extra_build_flags=
 //
 // # param.<name>=<default>|<valid values>|<effect>
 // param.duration=required|> 0 (seconds)|Length of the timed loop
 // param.pattern=random|strided, random|Order of the accesses: strided = lines in address order, random = lines in a random permutation (no duplicates)
 // param.working_set_bytes=1073741824|>= 2 x stride_bytes, <= 17179869184|Size of the table t; selects the memory level (L1, L2, LLC, HBM)
+// param.blocks=auto|auto or 1 ... 1048576|Number of thread blocks (256 threads each); auto = 128 per CU, fills the GPU. Fewer blocks leave wave slots or whole CUs idle (parallelism sweep; 228 = one block per CU on the MI300A)
 // param.stride_bytes=128|multiple of 16|Distance between the written elements; 128 = one access per cache line
 //
 // # Expectations (profile mode). To be confirmed with a disassembly (--save-temps).
@@ -23,7 +24,7 @@
 // value is computed from k, so apart from the index nothing is read (mirror image
 // of gather: 16 B irregular read + 4 B index there, 16 B irregular write + 4 B
 // index here). Same index as gather: every stride-th element of t once, in
-// address order (--pattern strided) or in a random order (random, default). Fixed grid (128 blocks per CU); small tables are written many
+// address order (--pattern strided) or in a random order (random, default). Grid 128 blocks per CU (--blocks); small tables are written many
 // times per launch (always with the same values), large ones once. Measures
 // irregular writes per memory level.
 // Source: own implementation.
@@ -75,6 +76,7 @@ int main(int argc, char** argv) {
     unsigned long long ws = 1ULL << 30, stride = 128;
     bool check = false, have_duration = false, have_pattern = false, have_ws = false,
          have_stride = false;
+    CommonOptions common;                          // --blocks etc. (common/bench.h)
 
     // ---- arguments (contract section 4) ----
     for (int i = 1; i < argc; ++i) {
@@ -97,6 +99,9 @@ int main(int argc, char** argv) {
         } else if (!strcmp(key, "--stride_bytes")) {
             seen = &have_stride;
             valid = parse_ull(val, &stride) && stride > 0 && stride % ELEM_BYTES == 0;
+        } else if (int r = common_option("scatter", key, val, &common)) {
+            if (r < 0) return 1;
+            continue;
         } else {
             fprintf(stderr, "scatter: unknown option %s\n", key);
             return 1;
@@ -123,7 +128,7 @@ int main(int argc, char** argv) {
     HIP_CHECK(hipGetDeviceProperties(&prop, 0));
     char pci[32];
     pci_bus_id(prop, pci, sizeof pci);
-    const unsigned blocks = BLOCKS_PER_CU * (unsigned)prop.multiProcessorCount;
+    const unsigned blocks = grid_blocks(common, BLOCKS_PER_CU * (unsigned)prop.multiProcessorCount);
     const unsigned long long g = (unsigned long long)blocks * THREADS;
     // Accesses per launch: large tables every element once; small tables (cache
     // levels) a whole number of rounds over the index, about ACCESSES_PER_THREAD per thread.

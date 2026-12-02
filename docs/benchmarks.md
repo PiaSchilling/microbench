@@ -24,8 +24,11 @@ benchmarks is described in `docs/benchmark_contract.md`.
 
 ## Parallelism: `--blocks` (Level 2 sweep)
 
-All Level 1 benchmarks except `chase` accept `--blocks <n>`, the number of thread blocks of 256
-threads. Without the option (or with `--blocks auto`) every benchmark runs its Level 1 grid, which
+All benchmarks except `chase` and `gemm` accept `--blocks <n>` (Level 1, and the Level 2 benchmarks
+`gather`, `scatter`, `intensity`: what Level 1 can do, Level 2 can do as well), the number of thread blocks of 256
+threads. `chase` runs one wavefront by design; its parallelism lever is the number of independent
+chains (planned). `gemm` (Level 3) derives its grid from the matrix size (one block per tile).
+Without the option (or with `--blocks auto`) every benchmark runs its Level 1 grid, which
 fills the GPU: 128 blocks per CU (as in rocprof-compute; only 8 are resident at a time, the rest
 queue). On the MI300A (228 CUs) that is 29 184 blocks. (`fma` used 8 blocks per CU, exactly one
 round, until 0.8.0; that left the VALU at 91-93 % of its peak, see `fma`.)
@@ -392,7 +395,8 @@ effect. The Level 2 runs therefore use the random order. The strided order matte
 at 16 B it is coalesced (like `read`/`cached_read`), at 32–64 B the lines are only partly used.
 
 **History.** 0.4.0 (2026-11-26) removed `--pattern strided` after the measurements above; 0.5.0
-(2026-12-01) restored it for the partly-used-line case (32–64 B).
+(2026-12-01) restored it for the partly-used-line case (32–64 B); 0.6.0 (2026-12-02) added
+`--blocks` (common option, as the Level 1 benchmarks).
 
 ## scatter
 
@@ -419,6 +423,8 @@ what the hardware moves (partial-line writes, possibly read-for-ownership) shows
 **Verification.** Every word of `t` is initialised with `0xFFFFFFFF`. After the timed loop the
 whole table is compared with the expected one: `t[idx[k]] == value(k)` for every `k`, and every other element still
 untouched. This also detects writes to wrong positions.
+
+**History.** 0.6.0 (2026-12-02) added `--blocks` (common option, as the Level 1 benchmarks).
 
 ## shared_read
 
