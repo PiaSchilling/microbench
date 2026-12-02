@@ -468,6 +468,46 @@ chain and counts 4 B per read, so it measures the LDS access rate rather than th
 the original also reads out of bounds (result depends on leftover LDS contents, see
 `shared_read_rocprof_prefill`). It is kept as a reference run for comparison.
 
+## shared_write
+
+**Kernel.** Write counterpart of `shared_read` (own implementation). Every block (256 threads) writes
+16 KiB of LDS per iteration: every thread writes four 16-byte elements (`ds_write_b128`), one in each
+4 KiB quarter, consecutive lanes write consecutive elements (no bank conflicts). Theoretical peak as
+for reads: 128 B per clock and CU.
+
+**Same addresses in every iteration.** Unlike `shared_read` the start element does not move: every
+element is written by exactly one thread, so the content after the loop is defined. With moving
+addresses, wavefronts that are at different iterations would write the same element in an undefined
+order. For stores there is nothing to hoist, so moving addresses are not needed.
+
+**Keeping the stores.** The stored values are never read inside the loop, so the compiler could drop
+or merge them. An empty `asm volatile("" ::: "memory")` after the four stores tells it that memory
+may be read there; it emits no instruction. Local ISA check (clang 18, gfx942, plain C with the same
+loop): 4 `ds_write_b128` and 4 `v_add_u32` per iteration.
+
+**Data.** The written value changes in every iteration (four adds of constant increments per
+thread), so the stored bits keep changing.
+
+**Verification.** After the loop and a barrier every thread reads back its four elements; block 0
+compares them with the value of its last iteration on the host.
+
+## shared_chase
+
+**Kernel.** LDS counterpart of `chase` (own implementation). One block of 256 threads copies a
+random chain (a single cycle through all nodes, Sattolo, as in `chase`) from global memory into the
+LDS; then one thread follows it. The chain stores byte offsets, so every loaded value is directly the
+address of the next load: per access one `ds_read_b32` and a wait, no address computation (local ISA
+check, clang 18, gfx942). `--nodes` (default 4096 = 16 KiB, at most 16384 = 64 KiB), `--accesses`
+(default 10^6).
+
+**What it measures.** The LDS load latency, `d_ns_per_access` (cycles: × the measured clock). The
+LDS has no cache lines and no levels, so the number of nodes should not matter; the random order only
+keeps the hardware and compiler from predicting addresses. The copy into the LDS (at most 64 KiB) is
+part of every launch but small compared with 10^6 dependent loads.
+
+**Level.** Reference value of Level 1, like the latency of `chase` (no utilisation axis; it sits at
+the origin of the resource space, like `chase`).
+
 ## shared_read_rocprof_prefill
 
 *Source in `src/experimental/`, not built by default: move it to `src/` and uncomment its runs in `config/runs.cfg` to run it.*
