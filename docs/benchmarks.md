@@ -50,8 +50,10 @@ output gives it. Sweep runs in `config/runs.cfg` are named after the Level 1 run
 ## fma
 
 **Kernel.** Based on Guerreiro et al. (HPCA 2018, `computeKernel.cu`), ported to HIP. Each
-thread loads one value, runs four independent chains of `ops_per_element` multiply-adds and
-stores the sum. Accounting: 8 operations per iteration and thread.
+thread loads one value, runs four independent chains of `--iterations` multiply-adds and
+stores the sum. Accounting: 8 operations per iteration and thread. `--iterations` only sets the
+length of one launch; it is not an intensity knob (one load and one store per thread and launch,
+so small values make the run launch-bound, not memory-bound).
 
 **Floating point (since 0.5.0).** The original chain `r = r*r + r` overflows to inf after 7
 (fp16), 10 (fp32) or 13 (fp64) iterations; afterwards the same value repeats, hardly any bits
@@ -72,6 +74,9 @@ because C++ promotes them to signed `int` (65535 × 65535 would overflow → und
 **Known behaviour.** fp32 and fp16 use packed instructions (two values per lane). int64 has no
 native multiply-add; the compiler emits three instructions, and the VALU utilization counter
 exceeds 100 %.
+
+**History.** 0.7.0 (2026-12-02): `--ops_per_element` renamed to `--iterations` (same name as in
+`mfma`, `smfma`, `cached_read`, `shared_read`); JSON field `e_ops_per_element` → `e_loop_iterations`.
 
 ## mfma
 
@@ -95,6 +100,9 @@ Kept as in rocprof-compute for now, to compare with its roofline peak.
 no verification (the store only prevents dead-code elimination; `verify_ok = null`). fp8 on
 gfx942 is the "fnuz" variant (AMD comment in `benchmark_gfx942.py`). License: MIT (notice in
 the source file).
+
+**History.** 0.4.0 (2026-12-02): `--iters` renamed to `--iterations`, JSON field `e_iters` →
+`e_loop_iterations` (same names in all benchmarks).
 
 **tf32 (own addition, version 0.2.0).** rocprof-compute has no tf32 kernel. `mfma_xf32` follows the
 same pattern as `mfma_f32` with `__builtin_amdgcn_mfma_f32_32x32x4_xf32` (expected
@@ -128,6 +136,9 @@ instruction name (fp16/bf16: 32768, int8/fp8: 65536 per instruction). Expected: 
 **Local ISA check (2026-11-24).** The four kernels, rewritten in plain C with the same builtins and
 compiled with clang 18 for gfx942, emit the expected `v_smfmac_*` instructions in the loop (23 VGPRs,
 no scratch, occupancy 8 waves per SIMD). To be confirmed with hipcc on the node.
+
+**History.** 0.3.0 (2026-12-02): `--iters` renamed to `--iterations`, JSON field `e_iters` →
+`e_loop_iterations` (same names in all benchmarks).
 
 ## copy
 

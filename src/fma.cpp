@@ -4,13 +4,13 @@
 // component=GPU/Compute/VALU
 // description=Four independent FMA chains per thread with bounded, changing values; compute pole of the design space
 // tags=compute-bound;valu
-// version=0.6.0
+// version=0.7.0
 // precisions=fp64,fp32,fp16,int64,int32,int16,int8
 // extra_build_flags=
 //
 // # param.<name>=<default>|<valid values>|<effect>
 // param.duration=required|> 0 (seconds)|Length of the timed loop
-// param.ops_per_element=1000000|>= 1|Multiply-adds per chain and thread; controls arithmetic intensity
+// param.iterations=1000000|>= 1|Multiply-adds per chain and thread; sets the length of one launch. Not an intensity knob: each thread loads and stores one element per launch, so small values make the run launch-bound, not memory-bound (intensity sweep: benchmark intensity)
 // param.precision=fp64|see precisions|Data type of the computation (integers are unsigned)
 // param.blocks=auto|auto or 1 ... 1048576|Number of thread blocks (256 threads each); auto = 8 per CU (8 x 256 threads = 32 wavefronts per CU, all wave slots resident), fills the GPU (Level 1). Fewer blocks leave wave slots or whole CUs idle (Level 2 parallelism sweep; 228 = one block per CU on the MI300A)
 //
@@ -175,7 +175,7 @@ static int run(double duration, long N, const char* precision, unsigned long lon
     const double a_gbyte = (double)launches * total * 2 * sizeof(T) / 1e9;   // 1 load + 1 store
     const double a_intensity = a_gflop / a_gbyte;
 
-    fprintf(stderr, "fma: precision=%s ops_per_element=%ld  %ld launches  %.3f s  %.1f %s\n",
+    fprintf(stderr, "fma: precision=%s iterations=%ld  %ld launches  %.3f s  %.1f %s\n",
             precision, N, launches, elapsed, a_gflop / elapsed, unit);
 
     // Exactly one line on stdout (contract section 5)
@@ -187,7 +187,7 @@ static int run(double duration, long N, const char* precision, unsigned long lon
            "\"d_gflop_per_s\": %.9g, \"d_gbyte_per_s\": %.9g, "
            "\"verify_ok\": %s, "
            "\"precision\": \"%s\", \"op_type\": \"%s\", "
-           "\"e_blocks\": %d, \"e_threads\": %d, \"e_ops_per_element\": %ld}\n",
+           "\"e_blocks\": %d, \"e_threads\": %d, \"e_loop_iterations\": %ld}\n",
            elapsed, launches, unix_s(u0), unix_s(u1), mono_ns(t0), mono_ns(t1), pci,
            a_gflop, a_gbyte, a_intensity, a_gflop / elapsed, a_gbyte / elapsed,
            verify, precision, op_type, blocks, threads, N);
@@ -207,7 +207,7 @@ static const char* const PRECISIONS[] = {"fp64", "fp32", "fp16", "int64", "int32
 
 int main(int argc, char** argv) {
     double duration = 0;
-    long N = 1000000;                       // = ops_per_element
+    long N = 1000000;                       // = --iterations
     const char* precision = "fp64";
     bool check = false, have_duration = false, have_ops = false, have_prec = false;
     CommonOptions common;                          // --blocks etc. (common/bench.h)
@@ -224,11 +224,11 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "fma: --duration must be a number > 0 (got '%s')\n", val);
                 return 1;
             }
-        } else if (!strcmp(key, "--ops_per_element")) {
-            if (have_ops) { fprintf(stderr, "fma: --ops_per_element given twice\n"); return 1; }
+        } else if (!strcmp(key, "--iterations")) {
+            if (have_ops) { fprintf(stderr, "fma: --iterations given twice\n"); return 1; }
             have_ops = true;
             if (!parse_long(val, &N) || N < 1) {
-                fprintf(stderr, "fma: --ops_per_element must be an integer >= 1 (got '%s')\n", val);
+                fprintf(stderr, "fma: --iterations must be an integer >= 1 (got '%s')\n", val);
                 return 1;
             }
         } else if (!strcmp(key, "--precision")) {

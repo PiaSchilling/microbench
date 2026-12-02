@@ -77,7 +77,7 @@ The metadata is a comment block at the very beginning of the source file:
 //
 // # param.<name>=<default>|<valid values>|<effect>
 // param.duration=required|> 0 (seconds)|Length of the timed loop
-// param.ops_per_element=1000000|>= 1|Multiply-adds per element; controls arithmetic intensity
+// param.iterations=1000000|>= 1|Multiply-adds per chain and thread; sets the length of one launch
 // param.precision=fp64|see precisions|Data type of the computation
 //
 // # Expectations (checked in profile mode)
@@ -247,9 +247,9 @@ One line per run:
 
 ```
 # Format:  <label> <benchmark> <arguments ...>
-fma_fp64        fma     --duration {DURATION} --ops_per_element 1000000 --precision fp64
-fma_fp32        fma     --duration {DURATION} --ops_per_element 1000000 --precision fp32
-#fma_int32      fma     --duration {DURATION} --ops_per_element 1000000 --precision int32
+fma_fp64        fma     --duration {DURATION} --iterations 1000000 --precision fp64
+fma_fp32        fma     --duration {DURATION} --iterations 1000000 --precision fp32
+#fma_int32      fma     --duration {DURATION} --iterations 1000000 --precision int32
 ```
 
 Rules:

@@ -4,14 +4,14 @@
 // component=GPU/Compute/MFMA
 // description=Matrix-core (MFMA) kernel of the rocprof-compute roofline: one MFMA chain per wavefront with constant operands; compute pole of the matrix cores
 // tags=compute-bound;mfma;matrix-core
-// version=0.3.0
+// version=0.4.0
 // precisions=fp64,fp32,tf32,fp16,bf16,int8,fp8
 // extra_build_flags=
 //
 // # param.<name>=<default>|<valid values>|<effect>
 // param.duration=required|> 0 (seconds)|Length of the timed loop
 // param.precision=fp64|see precisions|Input type of the MFMA instruction (tf32 = xf32 on gfx942; tf32, fp16, bf16, fp8: accumulation in fp32; int8: in int32)
-// param.iters=2000|>= 1|MFMA instructions per wavefront and launch (2000 as in rocprof-compute)
+// param.iterations=2000|>= 1|MFMA instructions per wavefront and launch (2000 as in rocprof-compute)
 // param.blocks=auto|auto or 1 ... 1048576|Number of thread blocks (256 threads each); auto = 128 per CU (as rocprof-compute), fills the GPU (Level 1). Fewer blocks leave wave slots or whole CUs idle (Level 2 parallelism sweep; 228 = one block per CU on the MI300A)
 //
 // # Expectations (profile mode). To be confirmed with a disassembly (--save-temps).
@@ -257,11 +257,11 @@ int main(int argc, char** argv) {
             if (have_prec) { fprintf(stderr, "mfma: --precision given twice\n"); return 1; }
             have_prec = true;
             precision = val;
-        } else if (!strcmp(key, "--iters")) {
-            if (have_iters) { fprintf(stderr, "mfma: --iters given twice\n"); return 1; }
+        } else if (!strcmp(key, "--iterations")) {
+            if (have_iters) { fprintf(stderr, "mfma: --iterations given twice\n"); return 1; }
             have_iters = true;
             if (!parse_long(val, &iters) || iters < 1 || iters > 1000000000L) {
-                fprintf(stderr, "mfma: --iters must be an integer between 1 and 1000000000 (got '%s')\n", val);
+                fprintf(stderr, "mfma: --iterations must be an integer between 1 and 1000000000 (got '%s')\n", val);
                 return 1;
             }
         } else if (int r = common_option("mfma", key, val, &common)) {
@@ -291,7 +291,7 @@ int main(int argc, char** argv) {
 
     const unsigned cus = (unsigned)prop.multiProcessorCount;
     const unsigned blocks = grid_blocks(common, BLOCKS_PER_CU * cus);
-    fprintf(stderr, "mfma: device %s (%s), precision=%s (%s), blocks=%u threads=%d iters=%ld\n",
+    fprintf(stderr, "mfma: device %s (%s), precision=%s (%s), blocks=%u threads=%d iterations=%ld\n",
             prop.name, pci, precision, type->instruction, blocks, WORKGROUP_SIZE, iters);
 
     float* d_dummy;
@@ -342,7 +342,7 @@ int main(int argc, char** argv) {
            "\"verify_ok\": null, "
            "\"precision\": \"%s\", \"op_type\": \"%s\", "
            "\"e_instruction\": \"%s\", \"e_ops_per_instruction\": %ld, "
-           "\"e_iters\": %ld, \"e_blocks\": %u, \"e_threads\": %d}\n",
+           "\"e_loop_iterations\": %ld, \"e_blocks\": %u, \"e_threads\": %d}\n",
            elapsed, launches, unix_s(u0), unix_s(u1), mono_ns(t0), mono_ns(t1), pci,
            a_gflop, a_gbyte, a_intensity, a_gflop / elapsed, a_gbyte / elapsed,
            precision, op_type, type->instruction, type->ops_per_instruction,
