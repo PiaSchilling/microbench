@@ -67,6 +67,15 @@ template <> struct Lane<float> {
     typedef float type __attribute__((vector_size(8))); static constexpr int n = 2; };
 template <> struct Lane<_Float16> {
     typedef _Float16 type __attribute__((vector_size(4))); static constexpr int n = 2; };
+// int8: the VALU has no 8-bit multiply-add. Each chain holds two values in a
+// vector of two 16-bit integers (multiply and add on 16-bit lanes; vector
+// arithmetic is not promoted to int, so unsigned wrap-around applies). The low
+// 8 bits of the 16-bit result equal the 8-bit result, so the values are the
+// same modulo 256. With uint8_t chains the compiler packs four chains into one
+// 32-bit register and spends about three shift/or/perm instructions per
+// multiply-add on unpacking and repacking (33 % of the peak).
+template <> struct Lane<uint8_t> {
+    typedef uint16_t type __attribute__((vector_size(4))); static constexpr int n = 2; };
 
 // Value with all lanes set to x
 template <typename T>

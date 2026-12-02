@@ -91,6 +91,11 @@ Changes, one by one:
   them to vector registers in every pass (22 moves per 16 `v_pk_fma_f32`): 48.7 TFLOP/s at
   1991 MHz, 42 % of the packed peak. An empty asm statement now keeps them in vector registers.
 - Default `--iterations` 31250 (= 500000 / 16 for 16 times as many blocks; same work per launch).
+- int8: with eight `uint8_t` chains the compiler packed four chains into one 32-bit register and
+  spent about three shift/or/perm instructions per multiply-add on unpacking (19.3 TOP/s, 33 %;
+  0.7.0 with four chains: 55.7 TOP/s). The VALU has no 8-bit multiply-add; the chains are now
+  vectors of two 16-bit integers (`v_pk_mul_lo_u16` + `v_pk_add_u16`), the low 8 bits are the
+  8-bit result. Expected: about the int16 rate.
 
 **History.** 0.8.0 (2026-12-02): eight chains instead of four, explicit packing for fp32/fp16 with
 the constants in vector registers, loop counters count down, grid 128 blocks per CU instead of 8;
