@@ -488,11 +488,12 @@ loop): 4 `ds_write_b128` and 4 `v_add_u32` per iteration.
 **Data.** The written value changes in every iteration (four adds of constant increments per
 thread), so the stored bits keep changing.
 
-**Two register sets (0.2.0).** 0.1.0 kept the value in one set of four registers: the adds of the
-next iteration changed the registers that the four `ds_write_b128` of the current iteration were
-still reading, so they had to wait (36.8 TB/s at 2058 MHz, LDS busy 61 %, no bank conflicts,
-2026-12-02). Now two sets are written in turn (even iterations from one, odd from the other); the
-written values are the same.
+**Write bandwidth (measured 2026-12-02).** 37 TB/s at 2060 MHz, 61 % of the read peak
+(`shared_read`: 59 TB/s, 99 %). The LDS is busy 61 % of the time, no bank conflicts. Not the kernel:
+a variant with two register sets written in turn (so that the adds of the next iteration never change
+registers that pending writes still read) gave the same 61 %. Probably a property of the hardware
+for 16-byte writes; for Level 1 this is still the write pole (the maximum reached). Open: narrower
+writes (8 or 4 B per lane) would show whether the width matters (candidate `shared_narrow`).
 
 **Verification.** After the loop and a barrier every thread reads back its four elements; block 0
 compares them with the value of its last iteration on the host.
