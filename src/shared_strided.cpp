@@ -1,5 +1,5 @@
 // ---- benchmark metadata ----
-// benchmark=shared_conflict
+// benchmark=shared_strided
 // level=2
 // component=GPU/Memory/LDS
 // description=4-byte reads from the LDS (ds_read_b32) with a word stride between the lanes; the stride sets the degree of bank conflicts (1 = none, 2 = 2-way, ... 32 = 32-way, 0 = broadcast)
@@ -18,7 +18,7 @@
 // expect_counters=SQ_LDS_BANK_CONFLICT
 // ---- end metadata ----
 //
-// shared_conflict: bank conflicts in the LDS (Level 2, lever "LDS access quality").
+// shared_strided: bank conflicts in the LDS (Level 2, lever "LDS access quality").
 // The LDS has 32 banks of 4 bytes; word w lies in bank w % 32, and one bank delivers
 // one word per clock. Lane l of a wavefront reads word l x stride (plus a shift per
 // iteration): with stride 1 the 32 lanes of a half wavefront hit 32 different banks,
@@ -35,7 +35,7 @@
 // loaded values as used (no arithmetic).
 // Source: own implementation; bank conflicts as in the AMD HIP performance
 // guidelines and Eschweiler et al. (PDP 2011).
-// Details: docs/benchmarks.md#shared_conflict
+// Details: docs/benchmarks.md#shared_strided
 // Interface: docs/benchmark_contract.md
 
 #include "common/bench.h"
@@ -127,7 +127,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const char* key = argv[i];
         if (!strcmp(key, "--check")) { check = true; continue; }
-        if (i + 1 >= argc) { fprintf(stderr, "shared_conflict: option %s requires a value\n", key); return 1; }
+        if (i + 1 >= argc) { fprintf(stderr, "shared_strided: option %s requires a value\n", key); return 1; }
         const char* val = argv[++i];
         bool* seen;
         bool valid;
@@ -140,21 +140,21 @@ int main(int argc, char** argv) {
         } else if (!strcmp(key, "--iterations")) {
             seen = &have_iters;
             valid = parse_ull(val, &iters_arg) && iters_arg >= 1 && iters_arg <= 1000000000ULL;
-        } else if (int r = common_option("shared_conflict", key, val, &common)) {
+        } else if (int r = common_option("shared_strided", key, val, &common)) {
             if (r < 0) return 1;
             continue;
         } else {
-            fprintf(stderr, "shared_conflict: unknown option %s\n", key);
+            fprintf(stderr, "shared_strided: unknown option %s\n", key);
             return 1;
         }
-        if (*seen) { fprintf(stderr, "shared_conflict: %s given twice\n", key); return 1; }
+        if (*seen) { fprintf(stderr, "shared_strided: %s given twice\n", key); return 1; }
         *seen = true;
         if (!valid) {
-            fprintf(stderr, "shared_conflict: invalid value for %s: '%s' (see: run_suite.sh --help shared_conflict)\n", key, val);
+            fprintf(stderr, "shared_strided: invalid value for %s: '%s' (see: run_suite.sh --help shared_strided)\n", key, val);
             return 1;
         }
     }
-    if (!have_duration) { fprintf(stderr, "shared_conflict: --duration is required\n"); return 1; }
+    if (!have_duration) { fprintf(stderr, "shared_strided: --duration is required\n"); return 1; }
     if (check) return 0;                       // arguments valid, no GPU access
     const int iters = (int)iters_arg;
     const unsigned stride = (unsigned)stride_arg;
@@ -169,7 +169,7 @@ int main(int argc, char** argv) {
     const unsigned blocks = grid_blocks(common, BLOCKS_PER_CU * cus);
     // useful LDS bytes read per launch: blocks x threads x iterations x 4 reads x 4 B
     const double bytes_per_launch = (double)blocks * THREADS * iters * READS * 4.0;
-    fprintf(stderr, "shared_conflict: device %s (%s), stride=%u words (conflict degree %u%s) blocks=%u threads=%d "
+    fprintf(stderr, "shared_strided: device %s (%s), stride=%u words (conflict degree %u%s) blocks=%u threads=%d "
             "iterations=%d, %.3f GB per launch\n",
             prop.name, pci, stride, degree, stride == 0 ? ", broadcast" : "", blocks, THREADS, iters,
             bytes_per_launch / 1e9);
@@ -204,7 +204,7 @@ int main(int argc, char** argv) {
     HIP_CHECK(hipMemcpy(h_out.data(), d_out, THREADS * sizeof(unsigned), hipMemcpyDeviceToHost));
     bool ok = true;
     for (unsigned t = 0; t < (unsigned)THREADS && ok; ++t) ok = (h_out[t] == reference(t, iters, stride));
-    if (!ok) fprintf(stderr, "shared_conflict: verification failed\n");
+    if (!ok) fprintf(stderr, "shared_strided: verification failed\n");
 
     // ---- results; GB = 10^9 byte. Bytes are useful LDS bytes (4 B per read) ----
     const double a_gbyte = (double)launches * bytes_per_launch / 1e9;
@@ -212,7 +212,7 @@ int main(int argc, char** argv) {
     const double a_intensity = a_gflop / a_gbyte;   // 0
     const double peak_2100 = 128.0 * cus * 2.1;    // GB/s at 2100 MHz (log only)
 
-    fprintf(stderr, "shared_conflict: %ld launches  %.3f s  %.1f GB/s  (%.1f %% of %.0f GB/s at 2100 MHz)  verify %s\n",
+    fprintf(stderr, "shared_strided: %ld launches  %.3f s  %.1f GB/s  (%.1f %% of %.0f GB/s at 2100 MHz)  verify %s\n",
             launches, elapsed, a_gbyte / elapsed, 100.0 * a_gbyte / elapsed / peak_2100, peak_2100,
             ok ? "ok" : "FAILED");
     printf("{\"runtime_s\": %.9f, \"iterations\": %ld, "

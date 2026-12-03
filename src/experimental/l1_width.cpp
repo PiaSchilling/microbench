@@ -2,7 +2,7 @@
 // benchmark=l1_width
 // level=1
 // component=GPU/Memory/Bandwidth
-// description=EXPERIMENT ONLY (axis validation): cached_read with 4-, 8- or 16-byte loads, otherwise identical; shows how the L1 limit (bytes per clock vs. lookups per clock) depends on the access width; not a coverage point
+// description=EXPERIMENT ONLY (axis validation): read with 4-, 8- or 16-byte loads, otherwise identical; shows how the L1 limit (bytes per clock vs. lookups per clock) depends on the access width; not a coverage point
 // tags=memory-bound;bandwidth;read-only;cache;experiment
 // version=0.1.0
 // extra_build_flags=
@@ -18,14 +18,14 @@
 // expect_counters=
 // ---- end metadata ----
 //
-// l1_width: the kernel of cached_read 0.2.0 (block-wise sweep, pseudo-random start per
+// l1_width: the kernel of read 0.2.0 (block-wise sweep, pseudo-random start per
 // block, four reads per iteration, one per quarter, 32-bit byte offsets, values only fed
 // to an empty inline asm), with the load width as a parameter. Experiment for the L1
 // axis: per width, L1 lookups
 // per instruction, lookups per clock and CU, bytes per clock and CU.
 // Lives in src/experimental/; build and run with --src-dir src/experimental and
 // --config config/runs_experimental.cfg.
-// Source: own implementation (derived from cached_read).
+// Source: own implementation (derived from read).
 
 #include <hip/hip_runtime.h>
 #include <cerrno>

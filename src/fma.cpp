@@ -10,7 +10,7 @@
 //
 // # param.<name>=<default>|<valid values>|<effect>
 // param.duration=required|> 0 (seconds)|Length of the timed loop
-// param.iterations=62500|>= 1|Multiply-adds per chain and thread; sets the length of one launch. Not an intensity knob: each thread loads and stores one element per launch, so small values make the run launch-bound, not memory-bound (intensity sweep: benchmark intensity)
+// param.iterations=62500|>= 1|Multiply-adds per chain and thread; sets the length of one launch. Not an intensity knob: each thread loads and stores one element per launch, so small values make the run launch-bound, not memory-bound (intensity sweep: benchmark read_compute)
 // param.precision=fp64|see precisions|Data type of the computation (integers are unsigned)
 // param.blocks=auto|auto or 1 ... 1048576|Number of thread blocks (256 threads each); auto = 128 per CU (32 wavefronts per CU resident, the rest in further rounds), fills the GPU (Level 1). Fewer blocks leave wave slots or whole CUs idle (Level 2 parallelism sweep; 228 = one block per CU on the MI300A)
 //
@@ -40,7 +40,7 @@
 // ---------------------------------------------------------------------------
 
 // Multiply-add a*b+c (with -ffp-contract=fast this becomes an FMA for floats).
-// Level 1 grid: 128 blocks x 256 threads per CU, as in read, cached_read and mfma.
+// Level 1 grid: 128 blocks x 256 threads per CU, as in read_nt, read and mfma.
 // 32 wavefronts per CU are resident at a time; the remaining blocks follow in
 // many short rounds, which keeps all CUs busy until the end of the launch. With
 // exactly one round (8 blocks per CU) fp64 reached only 91-93 % of the peak.

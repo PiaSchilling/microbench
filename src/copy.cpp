@@ -35,7 +35,7 @@
 #include <vector>
 
 static const int THREADS = 256;
-static const int BLOCKS_PER_CU = 128;                        // as in read / write / gather
+static const int BLOCKS_PER_CU = 128;                        // as in read_nt / write / gather
 static const unsigned long long LLC_BYTES = 64ULL << 20;    // above: every element once per launch
 static const unsigned long long COPIES_PER_THREAD = 16;      // for working sets up to LLC_BYTES
 static const unsigned ELEM_BYTES = 16;                       // sizeof(uint4)

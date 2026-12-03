@@ -100,7 +100,7 @@ Options:
   --pause <s>           pause between runs        (default: check ${MODE_PAUSE[check]}, profile ${MODE_PAUSE[profile]}, production ${MODE_PAUSE[production]})
   --repeat <n>          repetitions, run in rounds (default: 1)
   --shuffle [<seed>]    shuffle the order within each round (default seed: $DEFAULT_SEED)
-  --only <l1,l2,...>    run only these labels; shell patterns allowed, quoted: --only 'intensity*'
+  --only <l1,l2,...>    run only these labels; shell patterns allowed, quoted: --only 'read_compute*'
   --device <n>          GPU index, set as HIP_VISIBLE_DEVICES (default: 0)
   --timeout <s>         per-run timeout           (default: duration x $TIMEOUT_FACTOR + $TIMEOUT_OFFSET)
   --sample-interval <ms> telemetry interval       (default: $SAMPLE_INTERVAL; profile/production)
@@ -320,7 +320,7 @@ parse_runs() {
 }
 
 # select_runs: the runs given with --only (labels or shell patterns such as
-# 'intensity*', comma-separated); all runs without --only. A run selected by
+# 'read_compute*', comma-separated); all runs without --only. A run selected by
 # several entries is taken once.
 select_runs() {
     local l i found

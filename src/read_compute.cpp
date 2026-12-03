@@ -1,8 +1,8 @@
 // ---- benchmark metadata ----
-// benchmark=intensity
+// benchmark=read_compute
 // level=2
 // component=GPU/Compute/VALU
-// description=Reads like cached_read and applies an operation ops_per_element times to every loaded value; the arithmetic intensity sweeps from memory-bound (0) to compute-bound (large), on the memory level the buffer fits in (L1, L2, LLC, HBM)
+// description=Reads like read and applies an operation ops_per_element times to every loaded value; the arithmetic intensity sweeps from memory-bound (0) to compute-bound (large), on the memory level the buffer fits in (L1, L2, LLC, HBM)
 // tags=mixed;valu;bandwidth;intensity;sfu
 // version=0.1.0
 // precisions=fp64,fp32
@@ -13,7 +13,7 @@
 // param.op=fma|fma, div, sqrt, exp, sin, log|Operation applied to every loaded value (fma = multiply-add on the VALU; the others are special functions)
 // param.ops_per_element=0|0 ... 10000000|Operations per loaded value; 0 = reading only (memory-bound), large = compute-bound. Arithmetic intensity (fma) = 2 x ops_per_element / bytes per value
 // param.precision=fp64|see precisions|Data type of the values and the computation
-// param.working_set_bytes=16384|power of two, >= 16384, <= 4294967296|Size of the shared buffer; selects the memory level (L1 32 KiB per CU, L2 4 MiB per XCD, LLC 256 MiB; HBM: 4 GiB as in read, much larger than the LLC)
+// param.working_set_bytes=16384|power of two, >= 16384, <= 4294967296|Size of the shared buffer; selects the memory level (L1 32 KiB per CU, L2 4 MiB per XCD, LLC 256 MiB; HBM: 4 GiB as in read_nt, much larger than the LLC)
 // param.iterations=1000|>= 1|Loop iterations per thread and launch (4 reads of 16 B each); with ops_per_element it sets the launch length
 // param.blocks=auto|auto or 1 ... 1048576|Number of thread blocks (256 threads each); auto = 128 per CU, fills the GPU. Fewer blocks leave wave slots or whole CUs idle (228 = one block per CU on the MI300A)
 //
@@ -23,7 +23,7 @@
 // expect_counters=
 // ---- end metadata ----
 //
-// intensity: every thread reads like cached_read (four independent 16-byte reads per
+// read_compute: every thread reads like read (four independent 16-byte reads per
 // iteration, one in each quarter of a buffer shared by all blocks, consecutive
 // lanes read consecutive addresses, every block starts at its own pseudo-random
 // position) and then applies an operation ops_per_element times to every loaded
@@ -45,18 +45,18 @@
 //          hardware instruction.
 // Per iteration the processed values are summed (one add per value, not counted);
 // the sum keeps all reads and operations alive. ops_per_element = 0 is a read
-// kernel that adds the loaded values; compare with cached_read on the same level.
+// kernel that adds the loaded values; compare with read on the same level.
 // Counted: fma 2 operations per multiply-add, special functions 1 operation per call.
 // Source: own implementation; arithmetic intensity as the knob follows
-// Guerreiro et al. (HPCA 2018); access pattern from cached_read.
-// Details: docs/benchmarks.md#intensity
+// Guerreiro et al. (HPCA 2018); access pattern from read.
+// Details: docs/benchmarks.md#read_compute
 // Interface: docs/benchmark_contract.md
 
 #include "common/bench.h"
 #include <vector>
 
-static const int THREADS = 256;          // threads per block, as in cached_read
-static const int BLOCKS_PER_CU = 128;    // fixed grid, as in cached_read
+static const int THREADS = 256;          // threads per block, as in read
+static const int BLOCKS_PER_CU = 128;    // fixed grid, as in read
 static const int SLICES = 4;             // 16-byte reads per thread and iteration
 static const unsigned STEP_BYTES = THREADS * 16;   // a block moves by one block (4 KiB) per iteration
 static const unsigned PACK_BYTES = 16;   // bytes per read
@@ -81,7 +81,7 @@ __global__ void fill_kernel(T* buf, unsigned n) {
     for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += g) buf[i] = value<T>(i);
 }
 
-// Pseudo-random, 4 KiB-aligned start offset of a block (block 0 starts at 0), as in cached_read
+// Pseudo-random, 4 KiB-aligned start offset of a block (block 0 starts at 0), as in read
 __host__ __device__ inline unsigned block_start(unsigned block) {
     return (block * 2654435761u) & ~(STEP_BYTES - 1);
 }
@@ -101,13 +101,13 @@ __device__ inline T special(T y, T a) {
 // ---------------------------------------------------------------------------
 
 template <typename T, int OP>
-__global__ void intensity(const Pack<T>* __restrict__ buf, unsigned quarter, int iters, long nops,
+__global__ void read_compute(const Pack<T>* __restrict__ buf, unsigned quarter, int iters, long nops,
                           T a, T b, T ai, T bi, T d, T magic, T* out)
 {
     constexpr int P = PACK_BYTES / sizeof(T);   // values per read
     constexpr int V = SLICES * P;               // values per thread and iteration
 
-    // addressing as in cached_read: 32-bit byte offsets from four base pointers
+    // addressing as in read: 32-bit byte offsets from four base pointers
     // (a quarter is at most 1 GiB, so the offsets fit in 32 bits)
     const char* p0 = (const char*)buf;
     const char* p1 = p0 + (size_t)quarter * PACK_BYTES;
@@ -256,7 +256,7 @@ static int run(const Args& g) {
     // bytes read per launch: blocks x threads x iterations x 4 reads x 16 B
     const double bytes_per_launch = (double)blocks * THREADS * g.iters * SLICES * PACK_BYTES;
     const double values_per_launch = bytes_per_launch / sizeof(T);
-    fprintf(stderr, "intensity: device %s (%s), op=%s ops_per_element=%ld precision=%s buffer=%llu B "
+    fprintf(stderr, "read_compute: device %s (%s), op=%s ops_per_element=%ld precision=%s buffer=%llu B "
             "blocks=%u threads=%d iterations=%d, %.3f GB per launch\n",
             prop.name, pci, g.op_name, g.nops, g.precision, g.ws, blocks, THREADS, g.iters,
             bytes_per_launch / 1e9);
@@ -271,7 +271,7 @@ static int run(const Args& g) {
     HIP_CHECK(hipDeviceSynchronize());
 
     // Warmup (not part of the ROI)
-    hipLaunchKernelGGL((intensity<T, OP>), dim3(blocks), dim3(THREADS), 0, 0,
+    hipLaunchKernelGGL((read_compute<T, OP>), dim3(blocks), dim3(THREADS), 0, 0,
                        d_buf, quarter, g.iters, g.nops, a, b, ai, bi, d, magic, d_out);
     HIP_CHECK(hipGetLastError());
     HIP_CHECK(hipDeviceSynchronize());
@@ -283,7 +283,7 @@ static int run(const Args& g) {
     mono_clock::time_point t1;
     double elapsed;
     do {
-        hipLaunchKernelGGL((intensity<T, OP>), dim3(blocks), dim3(THREADS), 0, 0,
+        hipLaunchKernelGGL((read_compute<T, OP>), dim3(blocks), dim3(THREADS), 0, 0,
                            d_buf, quarter, g.iters, g.nops, a, b, ai, bi, d, magic, d_out);
         HIP_CHECK(hipGetLastError());
         HIP_CHECK(hipDeviceSynchronize());
@@ -306,7 +306,7 @@ static int run(const Args& g) {
             const double ref = (double)reference<T, OP>(t, quarter, g.iters, g.nops, a, b, ai, bi, d);
             const double got = (double)h_out[t];
             ok = std::isfinite(got) && std::fabs(got - ref) <= tol * std::fabs(ref);
-            if (!ok) fprintf(stderr, "intensity: verification failed (thread %u: %.17g, expected %.17g)\n",
+            if (!ok) fprintf(stderr, "read_compute: verification failed (thread %u: %.17g, expected %.17g)\n",
                              t, got, ref);
         }
         verify = ok ? "true" : "false";
@@ -317,7 +317,7 @@ static int run(const Args& g) {
     const double a_gflop = (double)launches * values_per_launch * ops_per_value / 1e9;
     const double a_intensity = a_gflop / a_gbyte;
 
-    fprintf(stderr, "intensity: %ld launches  %.3f s  %.1f GB/s  %.1f G%s/s  intensity %.3g  verify %s\n",
+    fprintf(stderr, "read_compute: %ld launches  %.3f s  %.1f GB/s  %.1f G%s/s  intensity %.3g  verify %s\n",
             launches, elapsed, a_gbyte / elapsed, a_gflop / elapsed, op_type, a_intensity, verify);
     printf("{\"runtime_s\": %.9f, \"iterations\": %ld, "
            "\"roi_start_unix\": %.6f, \"roi_end_unix\": %.6f, "
@@ -363,7 +363,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const char* key = argv[i];
         if (!strcmp(key, "--check")) { check = true; continue; }
-        if (i + 1 >= argc) { fprintf(stderr, "intensity: option %s requires a value\n", key); return 1; }
+        if (i + 1 >= argc) { fprintf(stderr, "read_compute: option %s requires a value\n", key); return 1; }
         const char* val = argv[++i];
         bool* seen;
         bool valid;
@@ -388,21 +388,21 @@ int main(int argc, char** argv) {
         } else if (!strcmp(key, "--iterations")) {
             seen = &have_iters;
             valid = parse_ull(val, &iters_arg) && iters_arg >= 1 && iters_arg <= 1000000000ULL;
-        } else if (int r = common_option("intensity", key, val, &g.common)) {
+        } else if (int r = common_option("read_compute", key, val, &g.common)) {
             if (r < 0) return 1;
             continue;
         } else {
-            fprintf(stderr, "intensity: unknown option %s\n", key);
+            fprintf(stderr, "read_compute: unknown option %s\n", key);
             return 1;
         }
-        if (*seen) { fprintf(stderr, "intensity: %s given twice\n", key); return 1; }
+        if (*seen) { fprintf(stderr, "read_compute: %s given twice\n", key); return 1; }
         *seen = true;
         if (!valid) {
-            fprintf(stderr, "intensity: invalid value for %s: '%s' (see: run_suite.sh --help intensity)\n", key, val);
+            fprintf(stderr, "read_compute: invalid value for %s: '%s' (see: run_suite.sh --help read_compute)\n", key, val);
             return 1;
         }
     }
-    if (!have_duration) { fprintf(stderr, "intensity: --duration is required\n"); return 1; }
+    if (!have_duration) { fprintf(stderr, "read_compute: --duration is required\n"); return 1; }
     if (check) return 0;                       // arguments valid, no GPU access
     g.iters = (int)iters_arg;
 

@@ -37,7 +37,7 @@
 #include <vector>
 
 static const int THREADS = 256;
-static const int BLOCKS_PER_CU = 128;                        // as in read / reuse
+static const int BLOCKS_PER_CU = 128;                        // as in read_nt / reuse
 static const unsigned long long LLC_BYTES = 64ULL << 20;    // above: every element once per launch
 static const unsigned long long ACCESSES_PER_THREAD = 16;    // for tables up to LLC_BYTES
 static const unsigned ELEM_BYTES = 16;                       // sizeof(uint4), widest load per lane

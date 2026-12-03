@@ -33,8 +33,8 @@
 #include "common/bench.h"
 #include <vector>
 
-static const int THREADS = 256;          // threads per block, as in read and gather
-static const int BLOCKS_PER_CU = 128;    // fixed grid, as in read and gather
+static const int THREADS = 256;          // threads per block, as in read_nt and gather
+static const int BLOCKS_PER_CU = 128;    // fixed grid, as in read_nt and gather
 static const int SLICES = 4;             // 16-byte reads per thread and iteration
 static const int ELEMS = THREADS * SLICES;   // 1024 x 16 B = 16 KiB LDS per block (4 blocks per CU)
 static const int SHIFT = 64;             // start element moves by one wavefront per iteration

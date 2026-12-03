@@ -393,7 +393,7 @@ Selected with `--mode check|profile|production`.
 | `--pause <s>` | Overrides the mode's default pause between runs |
 | `--repeat <n>` | Number of repetitions (rounds), default 1 |
 | `--shuffle [<seed>]` | Shuffle the order within each round, fixed seed |
-| `--only <label>[,<label>...]` | Run only these labels; shell patterns are allowed (quote them: `--only 'intensity*'`) |
+| `--only <label>[,<label>...]` | Run only these labels; shell patterns are allowed (quote them: `--only 'read_compute*'`) |
 | `--device <n>` | GPU index, set as `HIP_VISIBLE_DEVICES` (default 0; must be smaller than `gpus`) |
 | `--timeout <s>` | Per-run timeout (default `duration × 2 + 60 s`) |
 | `--sample-interval <ms>` | Telemetry sampling interval (default 100; 1 to 60000) |
