@@ -417,6 +417,9 @@ Below 128 B strided accesses share cache lines (factor ≈ accesses per line: 16
 order does not matter, in the caches and in HBM; 4096 B on the L2 shows no channel or set conflict
 effect. The Level 2 runs therefore use the random order. The strided order matters below 128 B:
 at 16 B it is coalesced (like `read_nt`/`read`), at 32–64 B the lines are only partly used.
+Runs (2026-12-03): `gather_random_<level>` / `scatter_random_<level>` (stride 128 B) and a stride
+sweep `gather_strided_<level>_s<16|32|64|128>` / `scatter_strided_...`, the global-memory
+counterpart of `shared_strided_s*` (renamed from `gather_<level>` / `scatter_<level>`).
 
 **History.** 0.4.0 (2026-11-26) removed `--pattern strided` after the measurements above; 0.5.0
 (2026-12-01) restored it for the partly-used-line case (32–64 B); 0.6.0 (2026-12-02) added
