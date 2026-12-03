@@ -515,6 +515,35 @@ write waits for its read (`s_waitcnt lgkmcnt`), as in any copy, hidden by the ot
 **Verification.** After the loop every thread reads back its two destination elements; block 0
 compares them with the source elements of its last iteration.
 
+## shared_conflict
+
+**Purpose (Level 2).** Lever "LDS access quality": bank conflicts, as in the AMD HIP performance
+guidelines and Eschweiler et al. (PDP 2011). Written by the author (kernel structure) and completed
+with AI assistance (index masking, verification, host part).
+
+**Background.** The LDS has 32 banks of 4 bytes. Byte address `a` lies in word `a / 4` and bank
+`(a / 4) % 32`; one bank delivers one word per clock. If several lanes of a wavefront need different
+words of the same bank, they are served one after the other (bank conflict). Two lanes reading the
+same word are no conflict (broadcast).
+
+**Kernel.** Every block fills 16 KiB of LDS (4096 words) once. Lane `l` (`threadIdx.x % 64`) reads
+word `l × stride` plus a shift of one word per iteration (keeps the compiler from hoisting the reads;
+shifting all lanes by one bank does not change the conflict pattern). Four reads per thread and
+iteration, 256 words apart (256 % 32 = 0: the same banks, the same conflict degree). The base is
+masked once per iteration to [0, 2048) (2048 % 32 = 0: the wrap-around does not change the bank;
+stride ≤ 32 keeps 63 × 32 = 2016 below 2048, so no two lanes wrap onto the same word); the four reads
+use constant offsets. Local ISA check (clang 18, gfx942): two `ds_read2st64_b32` (two reads each)
+and three VALU instructions per iteration. 4-byte reads instead of 16 bytes: only then does one lane
+map to exactly one bank.
+
+**Parameter.** `--stride_words 0 … 32`. Conflict degree = gcd(stride, 32): 1 and odd strides none,
+2 → 2-way, 4 → 4-way, … 32 → 32-way; 0 = broadcast. The degree is written to the JSON
+(`e_conflict_degree`). Reference point: stride 1 of this benchmark (not `shared_read`, which reads
+16 bytes per lane). Bytes counted: useful bytes (4 per read); `SQ_LDS_BANK_CONFLICT` shows the
+conflict cycles.
+
+**Verification.** Block 0: xor of the four words of the last iteration against the host reference.
+
 ## shared_chase
 
 **Kernel.** LDS counterpart of `chase` (own implementation). One block of 256 threads copies a
