@@ -226,6 +226,10 @@ l1_bytes_per_cu=32768
 l2_bytes_per_xcd=4194304
 llc_bytes=268435456
 hbm_bytes=137438953472
+
+# Power limit and highest gfx clock (for m_power_limited)
+power_limit_w=757
+gfx_clk_max_mhz=2100
 ```
 
 | Key | Meaning |
@@ -238,6 +242,8 @@ hbm_bytes=137438953472
 | `l2_bytes_per_xcd` | L2 cache size per XCD |
 | `llc_bytes` | Last level cache (Infinity Cache) size per GPU |
 | `hbm_bytes` | Main memory (HBM) size per GPU |
+| `power_limit_w` | optional: power limit in W (average power of throttled runs); with `gfx_clk_max_mhz` used for `m_power_limited` |
+| `gfx_clk_max_mhz` | optional: highest gfx clock in MHz |
 
 ---
 
@@ -559,6 +565,7 @@ These rows are the **ROI view**: only kernel starts inside the ROI. A **job view
 | `m_energy_j` | sampler | energy over the ROI (interpolated energy counter) |
 | `m_avg_power_w` | sampler | `m_energy_j / ROI length` |
 | `m_ppt_viol_pct`, `m_thm_viol_pct` | sampler | share of the ROI with power-limit / thermal throttling (interpolated residency counters) |
+| `m_power_limited` | sampler + system config | estimate of power throttling: `1` if `m_avg_power_w` ≥ 98 % of `power_limit_w` and `m_avg_gfx_clk_mhz` ≤ 95 % of `gfx_clk_max_mhz`, else `0` (aggregate mean = share of throttled repetitions); `null` if either key is missing. Stand-in while the firmware residency counters report N/A (image of about 2026-11-14 on GPU401) |
 | `m_telemetry_samples` | sampler | number of samples inside the ROI |
 | `m_avg_power_sampled_w` | sampler | mean of the sampled `power_w` (for comparison; `m_avg_power_w` is the reliable value) |
 | `m_avg_gfx_clk_mhz`, `m_min_gfx_clk_mhz`, `m_max_gfx_clk_mhz` | sampler | gfx clock over the ROI: mean, lowest and highest XCD clock |

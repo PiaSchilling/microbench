@@ -756,7 +756,8 @@ telemetry_for_run() {
     # only the part of the file written since shortly before the run
     from=$((TEL_LINES > 300 ? TEL_LINES - 300 : 1))
     line=$(tail -n +"$from" "$TELEMETRY" | awk -F, -v header="$TEL_HEADER" -v t0="$t0" -v t1="$t1" \
-        -v bdf="$bdf" -v cut="$dir/telemetry_roi.csv" -f "$LIB/json.awk" -f "$LIB/telemetry.awk")
+        -v bdf="$bdf" -v cut="$dir/telemetry_roi.csv" -v plim="${COMP[power_limit_w]:-}" \
+        -v fmax="${COMP[gfx_clk_max_mhz]:-}" -f "$LIB/json.awk" -f "$LIB/telemetry.awk")
     if [[ -z $line ]]; then
         TEL_REASON="no samples for device $bdf around the ROI"
         return
@@ -872,11 +873,20 @@ run_passes() {
 
 # throttle_note: after a run, point out power throttling (from the telemetry of pass 0)
 # when the GPU was at the power limit for more than THROTTLE_WARN_PCT % of the ROI;
-# then the hardware limited the run, not the kernel (clock below max_sclk).
+# then the hardware limited the run, not the kernel (clock below max_sclk). Without the
+# firmware counters (null) the estimate m_power_limited (power and clock) is used.
 THROTTLE_WARN_PCT=5
 throttle_note() {
     local ppt clk re='"m_ppt_viol_pct":([0-9.eE+-]+)' re2='"m_avg_gfx_clk_mhz":([0-9.eE+-]+)'
-    [[ $MFRAG =~ $re ]] || return 0
+    if [[ ! $MFRAG =~ $re ]]; then
+        [[ $MFRAG == *'"m_power_limited":1'* ]] || return 0
+        clk="?"
+        [[ $MFRAG =~ $re2 ]] && clk=$(awk -v v="${BASH_REMATCH[1]}" 'BEGIN { printf "%.0f", v }')
+        printf '%*s-> at the power limit (estimated from power and clock), avg clock %s MHz\n' \
+            $((LW + 2)) '' "$clk" >&2
+        log "       at the power limit (estimated from power and clock), avg clock $clk MHz"
+        return 0
+    fi
     ppt=${BASH_REMATCH[1]}
     clk="?"
     [[ $MFRAG =~ $re2 ]] && clk=$(awk -v v="${BASH_REMATCH[1]}" 'BEGIN { printf "%.0f", v }')
