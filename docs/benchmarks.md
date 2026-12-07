@@ -109,6 +109,37 @@ Lever: bit toggle rate. Same instructions and the same utilisation can draw very
   LDS benchmarks.
 - Runs: `<Level 1 label>_v<mode>` in `config/runs.cfg`; the JSON field `e_values` reports the mode.
 
+**Measured 2026-12-07** (one repetition each; power limit 760 W, highest gfx clock 2100 MHz):
+
+| run | zero | const | random |
+|---|---|---|---|
+| `fma_fp64` | 57.6 TF · 701 W · 1999 MHz | 57.6 TF · 696 W · 2003 MHz | 44.9 TF · 753 W · 1576 MHz |
+| `fma_fp32` | 108.9 TF · 750 W · 1894 MHz | 109.1 TF · 750 W · 1894 MHz | 89.2 TF · 754 W · 1561 MHz |
+| `fma_int32` | 54.9 TOP/s · 749 W · 1909 MHz | 54.4 TOP/s · 749 W · 1894 MHz | 46.3 TOP/s · 752 W · 1620 MHz |
+| `read_l2` | 22.1 TB/s · 461 W | 22.0 TB/s · 468 W | 21.5 TB/s · 665 W |
+| `read_nt_hbm` | 4.12 TB/s · 676 W · 2079 MHz | 4.12 TB/s · 742 W · 2080 MHz | 4.12 TB/s · 757 W · 1756 MHz |
+| `copy_hbm` | 3.49 TB/s · 637 W | 3.46 TB/s · 694 W | 3.47 TB/s · 757 W · 2053 MHz |
+| `read_compute_fma_fp64_hbm_n64` | 46.7 TF · 2.92 TB/s · 1625 MHz | 44.9 TF · 2.81 TB/s · 1566 MHz | 37.1 TF · 2.32 TB/s · 1309 MHz |
+
+- **Same utilisation, different power or clock.** Every pair has the same instructions and (apart
+  from throttled runs) the same utilisation on all axes. Random data costs up to 200 W more
+  (`read_l2`: 461 → 665 W, +44 %) or, at the power limit, up to 28 % throughput (`fma_fp64`).
+- **Compute (`fma`):** zero = const (both without bit changes); random drives the run to the power
+  limit, the firmware lowers the clock (2000 → 1576 MHz), the VALU stays at ~98 % of its peak at
+  that clock. The Level 1 default (45.1 TF at 1582 MHz) equals random: the changing chain (×1.3)
+  toggles almost all mantissa bits whatever the inputs are.
+- **Memory:** zero < const < random at the same bandwidth. const has no bit changes between
+  elements but still costs 50-70 W more than zero (`read_nt` +66 W, `copy` +57 W): the value
+  itself matters, not only the toggling (zero detection somewhere in the path, or ones costing
+  more than zeros on the lines; not distinguishable with these three modes, a 0xFF pattern would).
+- **`read_nt_hbm` random:** at the power limit the GPU clock drops by 320 MHz with no loss of
+  bandwidth (memory-bound): the firmware already lowers the clock that costs nothing here; zero
+  and const run the same kernel at the full 2080 MHz.
+- **Mixed (`read_compute` at the ridge point):** all three at the power limit; random lowers the
+  clock to 1309 MHz and with it FLOP/s *and* bandwidth (-20 %); the HBM axis falls from 55 to
+  44 %. Here the data values move the run along the roofline.
+
+
 ## fma
 
 **Kernel.** Based on Guerreiro et al. (HPCA 2018, `computeKernel.cu`), ported to HIP. Each

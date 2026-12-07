@@ -6,6 +6,7 @@ dependencies: HIP/C++ for the benchmarks, Bash and awk for everything else.
 
 - Benchmarks (what they do, sources, implementation notes): [docs/benchmarks.md](docs/benchmarks.md)
 - Specification of wrapper, benchmark interface and output files: [docs/benchmark_contract.md](docs/benchmark_contract.md)
+- Adding a new benchmark (steps, checklist, example to copy): [docs/adding_a_benchmark.md](docs/adding_a_benchmark.md)
 - Selection of the hardware counters: [docs/counter_selection.md](docs/counter_selection.md)
 
 ## Requirements

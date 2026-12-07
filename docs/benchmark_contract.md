@@ -3,7 +3,7 @@ version: 0.10.0
 
 # Benchmark Contract and Wrapper Interfaces
 
-This document specifies the interface between the wrapper and the benchmarks, the input files the wrapper reads and the output it produces. Every benchmark must comply with it, so the wrapper can stay generic and new benchmarks can be added without changing it (Q5).
+This document specifies the interface between the wrapper and the benchmarks, the input files the wrapper reads and the output it produces. Every benchmark must comply with it, so the wrapper can stay generic and new benchmarks can be added without changing it (Q5). Short guide and checklist for a new benchmark: `docs/adding_a_benchmark.md`; example to copy: `src/experimental/example_scale.cpp`.
 
 Guiding constraint: **no external dependencies** (R1). The wrapper is written in Bash and uses only standard tools (`awk`, `sed`, `grep`). Therefore:
 
@@ -23,7 +23,7 @@ suite/
     docs/                      all documentation, including per-benchmark docs
     src/
         <name>.cpp             one file per benchmark: metadata block (Section 3) + source
-        common/bench.h         host-side helpers shared by all benchmarks (no device code)
+        common/bench.h         helpers shared by all benchmarks (host code + setup fill kernels)
     build/                     built binaries (generated, not versioned)
     tools/
         sampler.c              telemetry sampler (Section 13)
@@ -37,7 +37,7 @@ suite/
     tests/                     tests of wrapper and build script with mock benchmarks (no GPU needed)
 ```
 
-- A benchmark is exactly one file plus the shared header `src/common/bench.h` (included as `#include "common/bench.h"`, found relative to the source file, no extra build flag). The header contains only host code (error checking, clocks, argument parsing, device information, common options); kernels stay in the benchmark file. `<name>` is the benchmark name used in the run config and the name of the built binary.
+- A benchmark is exactly one file plus the shared header `src/common/bench.h` (included as `#include "common/bench.h"`, found relative to the source file, no extra build flag). The header contains host code (error checking, clocks, argument parsing, device information, common options) and the setup kernels that fill input data for `--values` (they run before the timed region); the measured kernels stay in the benchmark file. `<name>` is the benchmark name used in the run config and the name of the built binary.
 - Documentation is kept out of `src/` so that only what is needed to build and run is shipped with the benchmarks.
 - The wrapper reads the metadata from the source at runtime, so `src/` must be present on the system (it is anyway, since benchmarks are built there).
 
@@ -127,7 +127,7 @@ Rules:
 - A parameter that selects the precision is always called `--precision`.
 - Unknown arguments, missing values or invalid values: error message on stderr, exit code 1.
 - `--check`: validate all arguments and exit with 0 (valid) or 1 (invalid). No GPU access, no stdout output. Must work on a login node.
-- **Common options:** options that only change the launch configuration or the input data (not the kernel code) have the same name, valid values and error messages in every benchmark that supports them; they are handled by `src/common/bench.h`. Currently: `--blocks auto|N` (number of thread blocks; `auto` = the benchmark's own grid, documented in its metadata). Each benchmark still documents the option in its own metadata (`param.<name>`).
+- **Common options:** options that only change the launch configuration or the input data (not the kernel code) have the same name, valid values and error messages in every benchmark that supports them; they are handled by `src/common/bench.h`. Currently: `--blocks auto|N` (number of thread blocks; `auto` = the benchmark's own grid, documented in its metadata) and `--values default|zero|const|random` (input data values; `default` = the benchmark's own data; only in benchmarks whose input comes from memory filled before the timed region, see `docs/benchmarks.md#data-values---values-level-2`). A benchmark that reports an effective value adds it as an `e_` field (`e_blocks`, `e_values`). Each benchmark still documents the option in its own metadata (`param.<name>`).
 - **Device selection:** the wrapper sets `HIP_VISIBLE_DEVICES=<n>` for each benchmark process. The benchmark only sees this one GPU and always uses device 0. Benchmarks contain no device selection code. This also enables parallel execution on several GPUs later (one process per GPU).
 - The benchmark does not know the wrapper mode. Modes only change what the wrapper passes and does around the run.
 
@@ -228,7 +228,7 @@ llc_bytes=268435456
 hbm_bytes=137438953472
 
 # Power limit and highest gfx clock (for m_power_limited)
-power_limit_w=757
+power_limit_w=760
 gfx_clk_max_mhz=2100
 ```
 
@@ -242,7 +242,7 @@ gfx_clk_max_mhz=2100
 | `l2_bytes_per_xcd` | L2 cache size per XCD |
 | `llc_bytes` | Last level cache (Infinity Cache) size per GPU |
 | `hbm_bytes` | Main memory (HBM) size per GPU |
-| `power_limit_w` | optional: power limit in W (average power of throttled runs); with `gfx_clk_max_mhz` used for `m_power_limited` |
+| `power_limit_w` | optional: power cap of the socket in W (`amd-smi static --limit`); with `gfx_clk_max_mhz` used for `m_power_limited` |
 | `gfx_clk_max_mhz` | optional: highest gfx clock in MHz |
 
 ---
