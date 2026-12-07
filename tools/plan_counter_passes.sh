@@ -47,7 +47,7 @@ report_errors "aborted" || exit 1
 ARCH=${COMP[arch]}
 WISHLIST=${WISHLIST:-$SUITE_DIR/config/counters_wishlist_$ARCH.cfg}
 OUT=${OUT:-$SUITE_DIR/config/counters_$ARCH.cfg}
-TEST_CMD=${TEST_CMD:-$SUITE_DIR/build/fma --duration 0.001 --ops_per_element 1000 --precision fp64}
+TEST_CMD=${TEST_CMD:-$SUITE_DIR/build/fma --duration 0.001 --iterations 1000 --precision fp64}
 
 command -v "$ROCPROF" >/dev/null 2>&1 || die "rocprofv3 not found ('$ROCPROF'; set --rocprof or load the ROCm module)"
 read -r -a TEST <<<"$TEST_CMD"

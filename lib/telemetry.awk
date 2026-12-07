@@ -25,6 +25,12 @@
 #     m_telemetry_samples, m_avg_power_sampled_w, m_avg_gfx_clk_mhz, m_min_gfx_clk_mhz,
 #     m_max_gfx_clk_mhz, m_avg_mem_clk_mhz, m_max_temp_c, m_max_temp_mem_c,
 #     m_avg_gfx_util_pct, m_avg_mem_util_pct, m_max_read_ms
+#     m_power_limited         1 if the run was throttled by the power limit, estimated
+#                             from power and clock: m_avg_power_w >= 98 % of plim and
+#                             m_avg_gfx_clk_mhz <= 95 % of fmax, else 0 (a number, so the
+#                             aggregate mean is the share of throttled repetitions) (-v plim=<W> -v fmax=<MHz>,
+#                             from the system config); null without plim/fmax. A stand-in for
+#                             m_ppt_viol_pct while the firmware counters are unavailable.
 #   Values that cannot be computed are null.
 
 BEGIN {
@@ -126,6 +132,9 @@ END {
         out = out ",\"m_avg_power_w\":" num(e == "" ? "" : e / ((t1 - t0) / 1e9))
         out = out ",\"m_ppt_viol_pct\":" num(ppt == "" || acc == "" || acc <= 0 ? "" : 100 * ppt / acc)
         out = out ",\"m_thm_viol_pct\":" num(thm == "" || acc == "" || acc <= 0 ? "" : 100 * thm / acc)
+        pw = (e == "" ? "" : e / ((t1 - t0) / 1e9)); ck = avg(b, "gfx_clk_mhz")
+        out = out ",\"m_power_limited\":" (plim == "" || fmax == "" || pw == "" || ck == "" ? "null" : \
+              (pw >= 0.98 * plim && ck <= 0.95 * fmax ? 1 : 0))
         out = out ",\"m_telemetry_samples\":" (n_in[b] + 0)
         out = out ",\"m_avg_power_sampled_w\":" num(avg(b, "power_w"))
         out = out ",\"m_avg_gfx_clk_mhz\":" num(avg(b, "gfx_clk_mhz"))

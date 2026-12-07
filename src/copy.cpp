@@ -4,12 +4,14 @@
 // component=GPU/Memory/Bandwidth
 // description=Copy kernel B[e] = A[e] with 16-byte elements in a grid-stride loop, consecutive addresses per wavefront (coalesced), as the Copy kernel of STREAM (McCalpin) / BabelStream; read + write bandwidth per memory level
 // tags=memory-bound;bandwidth;read-write
-// version=0.5.0
+// version=0.7.0
 // extra_build_flags=
 //
 // # param.<name>=<default>|<valid values>|<effect>
 // param.duration=required|> 0 (seconds)|Length of the timed loop
 // param.working_set_bytes=4294967296|multiple of 32, >= 32768, <= 4294967296|Size of both arrays together (A and B, half each); selects the memory level (L2, LLC, HBM)
+// param.values=default|default, zero, const, random|Contents of the source array A (Level 2 data-value lever): default = value(e) pattern by index; zero = all bits 0; const = every byte 0xA5; random = pseudo-random words. Changes only the data, not the kernel
+// param.blocks=auto|auto or 1 ... 1048576|Number of thread blocks (256 threads each); auto = 128 per CU, fills the GPU (Level 1). Fewer blocks leave wave slots or whole CUs idle (Level 2 parallelism sweep; 228 = one block per CU on the MI300A)
 //
 // # Expectations (profile mode). To be confirmed with a disassembly (--save-temps).
 // # expect_isa=global_load_dwordx4;global_store_dwordx4
@@ -30,27 +32,11 @@
 // Details: docs/benchmarks.md#copy
 // Interface: docs/benchmark_contract.md
 
-#include <hip/hip_runtime.h>
-#include <cerrno>
-#include <chrono>
-#include <cmath>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
+#include "common/bench.h"
 #include <vector>
 
-#define HIP_CHECK(call)                                                        \
-    do {                                                                       \
-        hipError_t e_ = (call);                                                \
-        if (e_ != hipSuccess) {                                                \
-            fprintf(stderr, "HIP error: %s (%s:%d)\n",                         \
-                    hipGetErrorString(e_), __FILE__, __LINE__);                \
-            exit(1);                                                           \
-        }                                                                      \
-    } while (0)
-
 static const int THREADS = 256;
-static const int BLOCKS_PER_CU = 128;                        // as in read / write / gather
+static const int BLOCKS_PER_CU = 128;                        // as in read_nt / write / gather
 static const unsigned long long LLC_BYTES = 64ULL << 20;    // above: every element once per launch
 static const unsigned long long COPIES_PER_THREAD = 16;      // for working sets up to LLC_BYTES
 static const unsigned ELEM_BYTES = 16;                       // sizeof(uint4)
@@ -87,39 +73,12 @@ __global__ void copy_kernel(const uint4* a, uint4* b, unsigned nbytes, unsigned 
     }
 }
 
-using mono_clock = std::chrono::steady_clock;  // CLOCK_MONOTONIC on Linux
-using unix_clock = std::chrono::system_clock;  // Unix time
-
-static long long mono_ns(mono_clock::time_point t) {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
-}
-static double unix_s(unix_clock::time_point t) {
-    return std::chrono::duration<double>(t.time_since_epoch()).count();
-}
-
-static bool parse_double(const char* s, double* out) {
-    char* end;
-    errno = 0;
-    double v = strtod(s, &end);
-    if (errno || end == s || *end != '\0' || !std::isfinite(v)) return false;
-    *out = v;
-    return true;
-}
-
-static bool parse_ull(const char* s, unsigned long long* out) {
-    char* end;
-    errno = 0;
-    if (*s == '-') return false;
-    unsigned long long v = strtoull(s, &end, 10);
-    if (errno || end == s || *end != '\0') return false;
-    *out = v;
-    return true;
-}
-
 int main(int argc, char** argv) {
     double duration = 0;
     unsigned long long ws = 4ULL << 30;
     bool check = false, have_duration = false, have_ws = false;
+    CommonOptions common;                          // --blocks, --values (common/bench.h)
+    common.allow_values = true;
 
     // ---- arguments (contract section 4) ----
     for (int i = 1; i < argc; ++i) {
@@ -135,6 +94,9 @@ int main(int argc, char** argv) {
         } else if (!strcmp(key, "--working_set_bytes")) {
             seen = &have_ws;
             valid = parse_ull(val, &ws) && ws >= 32768 && ws <= (1ULL << 32) && ws % (2 * ELEM_BYTES) == 0;
+        } else if (int r = common_option("copy", key, val, &common)) {
+            if (r < 0) return 1;
+            continue;
         } else {
             fprintf(stderr, "copy: unknown option %s\n", key);
             return 1;
@@ -153,9 +115,8 @@ int main(int argc, char** argv) {
     hipDeviceProp_t prop;
     HIP_CHECK(hipGetDeviceProperties(&prop, 0));
     char pci[32];
-    snprintf(pci, sizeof pci, "%04x:%02x:%02x.0",
-             (unsigned)prop.pciDomainID, (unsigned)prop.pciBusID, (unsigned)prop.pciDeviceID);
-    const unsigned blocks = BLOCKS_PER_CU * (unsigned)prop.multiProcessorCount;
+    pci_bus_id(prop, pci, sizeof pci);
+    const unsigned blocks = grid_blocks(common, BLOCKS_PER_CU * (unsigned)prop.multiProcessorCount);
     const unsigned long long g = (unsigned long long)blocks * THREADS;
     const unsigned long long n = ws / (2 * ELEM_BYTES);               // elements per array
     // Copies per launch: large working sets every element once; small ones (cache
@@ -166,16 +127,28 @@ int main(int argc, char** argv) {
         m = rounds * n;
     }
     if (m + g >= (1ULL << 32)) { fprintf(stderr, "copy: too many copies per launch for 32-bit counters\n"); return 1; }
-    fprintf(stderr, "copy: device %s (%s), working_set=%llu B (2 arrays) elements=%llu copies=%llu blocks=%u\n",
-            prop.name, pci, ws, n, m, blocks);
+    fprintf(stderr, "copy: device %s (%s), working_set=%llu B (2 arrays) elements=%llu copies=%llu blocks=%u values=%s\n",
+            prop.name, pci, ws, n, m, blocks, value_mode_name(common.values));
 
     uint4 *d_a, *d_b;
     HIP_CHECK(hipMalloc(&d_a, n * ELEM_BYTES));
     HIP_CHECK(hipMalloc(&d_b, n * ELEM_BYTES));
-    hipLaunchKernelGGL(fill_kernel, dim3(blocks), dim3(THREADS), 0, 0, d_a, (unsigned long)n);
-    HIP_CHECK(hipGetLastError());
-    HIP_CHECK(hipMemset(d_b, 0, n * ELEM_BYTES));
+    const bool own_values = common.values == VALUES_DEFAULT;
+    if (own_values) {
+        hipLaunchKernelGGL(fill_kernel, dim3(blocks), dim3(THREADS), 0, 0, d_a, (unsigned long)n);
+        HIP_CHECK(hipGetLastError());
+    } else {
+        fill_bytes(d_a, n * ELEM_BYTES, common.values);
+    }
+    // B starts with a pattern that differs from A, so the verification sees the copy
+    // (0 for the own values as before; 0x5A otherwise, also for --values zero)
+    HIP_CHECK(hipMemset(d_b, own_values ? 0 : 0x5A, n * ELEM_BYTES));
     HIP_CHECK(hipDeviceSynchronize());
+    std::vector<uint4> h_a;                         // host copy of A for --values (verification)
+    if (!own_values) {
+        h_a.resize(n);
+        HIP_CHECK(hipMemcpy(h_a.data(), d_a, n * ELEM_BYTES, hipMemcpyDeviceToHost));
+    }
 
     // Warmup (not part of the ROI)
     hipLaunchKernelGGL(copy_kernel, dim3(blocks), dim3(THREADS), 0, 0,
@@ -200,13 +173,13 @@ int main(int argc, char** argv) {
     } while (elapsed < duration);
     const unix_clock::time_point u1 = unix_clock::now();
 
-    // ---- verification: every element of B holds value(e) ----
+    // ---- verification: every element of B holds value(e) (or A's element for --values) ----
     std::vector<uint4> h_b(n);
     HIP_CHECK(hipMemcpy(h_b.data(), d_b, n * ELEM_BYTES, hipMemcpyDeviceToHost));
     bool ok = true;
     unsigned long long bad = 0;
     for (unsigned long long e = 0; e < n; ++e) {
-        const uint4 v = value(e), h = h_b[e];
+        const uint4 v = own_values ? value(e) : h_a[e], h = h_b[e];
         if (h.x != v.x || h.y != v.y || h.z != v.z || h.w != v.w) { bad = e; ok = false; break; }
     }
     if (!ok) fprintf(stderr, "copy: verification failed at element %llu\n", bad);
@@ -225,10 +198,10 @@ int main(int argc, char** argv) {
            "\"a_gflop\": %.9g, \"a_gbyte\": %.9g, \"a_intensity\": %.9g, "
            "\"d_gflop_per_s\": %.9g, \"d_gbyte_per_s\": %.9g, "
            "\"verify_ok\": %s, "
-           "\"e_working_set_bytes\": %llu, \"e_elements\": %llu, \"e_copies\": %llu, \"e_blocks\": %u, \"e_threads\": %d}\n",
+           "\"e_working_set_bytes\": %llu, \"e_elements\": %llu, \"e_copies\": %llu, \"e_blocks\": %u, \"e_threads\": %d, \"e_values\": \"%s\"}\n",
            elapsed, launches, unix_s(u0), unix_s(u1), mono_ns(t0), mono_ns(t1), pci,
            a_gflop, a_gbyte, a_intensity, a_gflop / elapsed, a_gbyte / elapsed,
-           ok ? "true" : "false", ws, n, m, blocks, THREADS);
+           ok ? "true" : "false", ws, n, m, blocks, THREADS, value_mode_name(common.values));
     fflush(stdout);
 
     HIP_CHECK(hipFree(d_a));

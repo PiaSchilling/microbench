@@ -511,6 +511,26 @@ test_only_with_unknown_label() {
     check_rejected "--only: label 'nope' not found"
 }
 
+register only_with_pattern
+test_only_with_pattern() {
+    cfg "aa  mock_ok  --duration {DURATION}
+ab  mock_ok  --duration {DURATION}
+b   mock_ok  --duration {DURATION}"
+    wrap --mode check --only 'a*,ab'
+    need_dir || return
+    check_contains "$DIR/wrapper.log" "PLAN     aa"
+    check_contains "$DIR/wrapper.log" "PLAN     ab"
+    check_not_contains "$DIR/wrapper.log" "PLAN     b "
+    check_contains "$DIR/wrapper.log" "2 run(s)"
+}
+
+register only_with_unmatched_pattern
+test_only_with_unmatched_pattern() {
+    cfg "a  mock_ok  --duration {DURATION}"
+    wrap --mode check --only 'x*'
+    check_rejected "--only: pattern 'x*' matches no label"
+}
+
 register all_errors_reported_together
 test_all_errors_reported_together() {
     cfg "a  mock_ok  --precision fp64

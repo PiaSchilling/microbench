@@ -2,14 +2,16 @@
 // benchmark=gather
 // level=2
 // component=GPU/Memory/Bandwidth
-// description=Indirect read t[idx[k]] (gather) of 16-byte elements, independent accesses; random order of the cache lines; rate and bandwidth of irregular reads per memory level
+// description=Indirect read t[idx[k]] (gather) of 16-byte elements, independent accesses; strided (address order) or random order of the cache lines; rate and bandwidth of irregular reads per memory level
 // tags=memory-bound;bandwidth;irregular
-// version=0.4.0
+// version=0.6.0
 // extra_build_flags=
 //
 // # param.<name>=<default>|<valid values>|<effect>
 // param.duration=required|> 0 (seconds)|Length of the timed loop
+// param.pattern=random|strided, random|Order of the accesses: strided = lines in address order, random = lines in a random permutation (no duplicates)
 // param.working_set_bytes=1073741824|>= 2 x stride_bytes, <= 17179869184|Size of the table t; selects the memory level (L1, L2, LLC, HBM)
+// param.blocks=auto|auto or 1 ... 1048576|Number of thread blocks (256 threads each); auto = 128 per CU, fills the GPU. Fewer blocks leave wave slots or whole CUs idle (parallelism sweep; 228 = one block per CU on the MI300A)
 // param.stride_bytes=128|multiple of 16|Distance between the accessed elements; 128 = one access per cache line
 //
 // # Expectations (profile mode). To be confirmed with a disassembly (--save-temps).
@@ -20,36 +22,22 @@
 // gather: the threads read 16-byte elements (the widest load per lane) of the
 // table t at the addresses given by an index array (t[idx[k]]); the accesses are
 // independent of each other. The index visits every stride-th element of t once,
-// in a random order. Fixed grid (128 blocks per CU); small tables are read many
+// in address order (--pattern strided) or in a random order (random, default). With
+// a stride of 128 B (one access per cache line) both orders behave the same; below
+// 128 B strided accesses share cache lines (64 B: two accesses per line). Grid 128 blocks per CU (--blocks); small tables are read many
 // times per launch, large ones once. Measures the bandwidth of irregular reads per
 // memory level; the counterpart of chase (dependent accesses, latency).
 // Source: own implementation (gather as in the HPC Challenge).
 // Details: docs/benchmarks.md#gather
 // Interface: docs/benchmark_contract.md
 
-#include <hip/hip_runtime.h>
+#include "common/bench.h"
 #include <algorithm>
-#include <cerrno>
-#include <chrono>
-#include <cmath>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <random>
 #include <vector>
 
-#define HIP_CHECK(call)                                                        \
-    do {                                                                       \
-        hipError_t e_ = (call);                                                \
-        if (e_ != hipSuccess) {                                                \
-            fprintf(stderr, "HIP error: %s (%s:%d)\n",                         \
-                    hipGetErrorString(e_), __FILE__, __LINE__);                \
-            exit(1);                                                           \
-        }                                                                      \
-    } while (0)
-
 static const int THREADS = 256;
-static const int BLOCKS_PER_CU = 128;                        // as in read / reuse
+static const int BLOCKS_PER_CU = 128;                        // as in read_nt / reuse
 static const unsigned long long LLC_BYTES = 64ULL << 20;    // above: every element once per launch
 static const unsigned long long ACCESSES_PER_THREAD = 16;    // for tables up to LLC_BYTES
 static const unsigned ELEM_BYTES = 16;                       // sizeof(uint4), widest load per lane
@@ -79,40 +67,13 @@ __global__ void gather(const uint4* t, const unsigned int* idx, uint4* a,
     a[tid] = s;                                // contiguous store, prevents dead-code elimination
 }
 
-using mono_clock = std::chrono::steady_clock;  // CLOCK_MONOTONIC on Linux
-using unix_clock = std::chrono::system_clock;  // Unix time
-
-static long long mono_ns(mono_clock::time_point t) {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
-}
-static double unix_s(unix_clock::time_point t) {
-    return std::chrono::duration<double>(t.time_since_epoch()).count();
-}
-
-static bool parse_double(const char* s, double* out) {
-    char* end;
-    errno = 0;
-    double v = strtod(s, &end);
-    if (errno || end == s || *end != '\0' || !std::isfinite(v)) return false;
-    *out = v;
-    return true;
-}
-
-static bool parse_ull(const char* s, unsigned long long* out) {
-    char* end;
-    errno = 0;
-    if (*s == '-') return false;
-    unsigned long long v = strtoull(s, &end, 10);
-    if (errno || end == s || *end != '\0') return false;
-    *out = v;
-    return true;
-}
-
 int main(int argc, char** argv) {
     double duration = 0;
+    const char* pattern = "random";
     unsigned long long ws = 1ULL << 30, stride = 128;
-    bool check = false, have_duration = false, have_ws = false,
+    bool check = false, have_duration = false, have_pattern = false, have_ws = false,
          have_stride = false;
+    CommonOptions common;                          // --blocks etc. (common/bench.h)
 
     // ---- arguments (contract section 4) ----
     for (int i = 1; i < argc; ++i) {
@@ -125,12 +86,19 @@ int main(int argc, char** argv) {
         if (!strcmp(key, "--duration")) {
             seen = &have_duration;
             valid = parse_double(val, &duration) && duration > 0;
+        } else if (!strcmp(key, "--pattern")) {
+            seen = &have_pattern;
+            valid = !strcmp(val, "strided") || !strcmp(val, "random");
+            pattern = val;
         } else if (!strcmp(key, "--working_set_bytes")) {
             seen = &have_ws;
             valid = parse_ull(val, &ws) && ws > 0 && ws <= (1ULL << 34);
         } else if (!strcmp(key, "--stride_bytes")) {
             seen = &have_stride;
             valid = parse_ull(val, &stride) && stride > 0 && stride % ELEM_BYTES == 0;
+        } else if (int r = common_option("gather", key, val, &common)) {
+            if (r < 0) return 1;
+            continue;
         } else {
             fprintf(stderr, "gather: unknown option %s\n", key);
             return 1;
@@ -150,13 +118,14 @@ int main(int argc, char** argv) {
     if (table_elems > 0xFFFFFFFFull) { fprintf(stderr, "gather: table too large for 32-bit indices\n"); return 1; }
     if (check) return 0;                                              // arguments valid, no GPU access
 
+    const bool random = !strcmp(pattern, "random");
+
     // ---- setup ----
     hipDeviceProp_t prop;
     HIP_CHECK(hipGetDeviceProperties(&prop, 0));
     char pci[32];
-    snprintf(pci, sizeof pci, "%04x:%02x:%02x.0",
-             (unsigned)prop.pciDomainID, (unsigned)prop.pciBusID, (unsigned)prop.pciDeviceID);
-    const unsigned blocks = BLOCKS_PER_CU * (unsigned)prop.multiProcessorCount;
+    pci_bus_id(prop, pci, sizeof pci);
+    const unsigned blocks = grid_blocks(common, BLOCKS_PER_CU * (unsigned)prop.multiProcessorCount);
     const unsigned long long g = (unsigned long long)blocks * THREADS;
     // Accesses per launch: large tables every element once; small tables (cache
     // levels) a whole number of rounds over the index, about ACCESSES_PER_THREAD per thread.
@@ -165,14 +134,14 @@ int main(int argc, char** argv) {
         const unsigned long long rounds = (g * ACCESSES_PER_THREAD + n - 1) / n;
         m = rounds * n;
     }
-    fprintf(stderr, "gather: device %s (%s), table=%llu B stride=%llu B index=%llu accesses=%llu blocks=%u\n",
-            prop.name, pci, ws, stride, n, m, blocks);
+    fprintf(stderr, "gather: device %s (%s), pattern=%s table=%llu B stride=%llu B index=%llu accesses=%llu blocks=%u\n",
+            prop.name, pci, pattern, ws, stride, n, m, blocks);
 
-    // Index: every stride-th element once, in a random permutation
+    // Index: every stride-th element once; strided = in address order, random = in a random permutation
     // (Fisher-Yates, fixed seed, reproducible).
     std::vector<unsigned int> h_idx(n);
     for (unsigned long long k = 0; k < n; ++k) h_idx[k] = (unsigned int)k;
-    {
+    if (random) {
         std::mt19937_64 rng(12345);
         for (unsigned long long k = n - 1; k > 0; --k) {
             std::uniform_int_distribution<unsigned long long> d(0, k);
@@ -248,13 +217,13 @@ int main(int argc, char** argv) {
            "\"e_pci_bus_id\": \"%s\", "
            "\"a_gflop\": %.9g, \"a_gbyte\": %.9g, \"a_intensity\": %.9g, "
            "\"d_gflop_per_s\": %.9g, \"d_gbyte_per_s\": %.9g, "
-           "\"verify_ok\": %s, "
+           "\"verify_ok\": %s, \"pattern\": \"%s\", "
            "\"d_gaccess_per_s\": %.9g, "
            "\"e_working_set_bytes\": %llu, \"e_stride_bytes\": %llu, \"e_accesses\": %llu, "
            "\"e_index_length\": %llu, \"e_blocks\": %u, \"e_threads\": %d}\n",
            elapsed, launches, unix_s(u0), unix_s(u1), mono_ns(t0), mono_ns(t1), pci,
            a_gflop, a_gbyte, a_intensity, a_gflop / elapsed, a_gbyte / elapsed,
-           ok ? "true" : "false", accesses / elapsed / 1e9,
+           ok ? "true" : "false", pattern, accesses / elapsed / 1e9,
            ws, stride, m, n, blocks, THREADS);
     fflush(stdout);
 

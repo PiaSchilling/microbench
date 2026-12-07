@@ -4,13 +4,14 @@
 // component=GPU/Memory/LDS
 // description=Independent 16-byte reads from the LDS (ds_read_b128), consecutive addresses per wavefront, no bank conflicts; LDS read bandwidth
 // tags=lds;bandwidth;read-only
-// version=0.2.0
+// version=0.3.0
 // extra_build_flags=
 //
 // # param.<name>=<default>|<valid values>|<effect>
 // param.duration=required|> 0 (seconds)|Length of the timed loop
 // param.iterations=1000|>= 1|Loop iterations per thread and launch (4 reads of 16 B each); controls the launch length
 // param.consume=asm|asm, sum|How the loaded values are used: asm = empty inline asm marks them as used (almost no VALU), sum = summed with v_add3_u32 (VALU about 40 %)
+// param.blocks=auto|auto or 1 ... 1048576|Number of thread blocks (256 threads each); auto = 128 per CU, fills the GPU (Level 1). Fewer blocks leave wave slots or whole CUs idle (Level 2 parallelism sweep; 228 = one block per CU on the MI300A)
 //
 // # Expectations (profile mode). To be confirmed with a disassembly (--save-temps).
 // # expect_isa=ds_read_b128
@@ -29,27 +30,11 @@
 // Details: docs/benchmarks.md#shared_read
 // Interface: docs/benchmark_contract.md
 
-#include <hip/hip_runtime.h>
-#include <cerrno>
-#include <chrono>
-#include <cmath>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
+#include "common/bench.h"
 #include <vector>
 
-#define HIP_CHECK(call)                                                        \
-    do {                                                                       \
-        hipError_t e_ = (call);                                                \
-        if (e_ != hipSuccess) {                                                \
-            fprintf(stderr, "HIP error: %s (%s:%d)\n",                         \
-                    hipGetErrorString(e_), __FILE__, __LINE__);                \
-            exit(1);                                                           \
-        }                                                                      \
-    } while (0)
-
-static const int THREADS = 256;          // threads per block, as in read and gather
-static const int BLOCKS_PER_CU = 128;    // fixed grid, as in read and gather
+static const int THREADS = 256;          // threads per block, as in read_nt and gather
+static const int BLOCKS_PER_CU = 128;    // fixed grid, as in read_nt and gather
 static const int SLICES = 4;             // 16-byte reads per thread and iteration
 static const int ELEMS = THREADS * SLICES;   // 1024 x 16 B = 16 KiB LDS per block (4 blocks per CU)
 static const int SHIFT = 64;             // start element moves by one wavefront per iteration
@@ -138,39 +123,11 @@ static unsigned reference(unsigned tid, int iters, bool sum) {
 // Host
 // ---------------------------------------------------------------------------
 
-using mono_clock = std::chrono::steady_clock;  // CLOCK_MONOTONIC on Linux
-using unix_clock = std::chrono::system_clock;  // Unix time
-
-static long long mono_ns(mono_clock::time_point t) {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
-}
-static double unix_s(unix_clock::time_point t) {
-    return std::chrono::duration<double>(t.time_since_epoch()).count();
-}
-
-static bool parse_double(const char* s, double* out) {
-    char* end;
-    errno = 0;
-    double v = strtod(s, &end);
-    if (errno || end == s || *end != '\0' || !std::isfinite(v)) return false;
-    *out = v;
-    return true;
-}
-
-static bool parse_ull(const char* s, unsigned long long* out) {
-    char* end;
-    errno = 0;
-    if (*s == '-') return false;
-    unsigned long long v = strtoull(s, &end, 10);
-    if (errno || end == s || *end != '\0') return false;
-    *out = v;
-    return true;
-}
-
 int main(int argc, char** argv) {
     double duration = 0;
     unsigned long long iters_arg = 1000;
     bool check = false, have_duration = false, have_iters = false, have_consume = false;
+    CommonOptions common;                          // --blocks etc. (common/bench.h)
     bool sum = false;                          // --consume asm (default)
 
     // ---- arguments (contract section 4) ----
@@ -191,6 +148,9 @@ int main(int argc, char** argv) {
             seen = &have_consume;
             valid = !strcmp(val, "asm") || !strcmp(val, "sum");
             sum = !strcmp(val, "sum");
+        } else if (int r = common_option("shared_read", key, val, &common)) {
+            if (r < 0) return 1;
+            continue;
         } else {
             fprintf(stderr, "shared_read: unknown option %s\n", key);
             return 1;
@@ -210,10 +170,9 @@ int main(int argc, char** argv) {
     hipDeviceProp_t prop;
     HIP_CHECK(hipGetDeviceProperties(&prop, 0));
     char pci[32];
-    snprintf(pci, sizeof pci, "%04x:%02x:%02x.0",
-             (unsigned)prop.pciDomainID, (unsigned)prop.pciBusID, (unsigned)prop.pciDeviceID);
+    pci_bus_id(prop, pci, sizeof pci);
     const unsigned cus = (unsigned)prop.multiProcessorCount;
-    const unsigned blocks = BLOCKS_PER_CU * cus;
+    const unsigned blocks = grid_blocks(common, BLOCKS_PER_CU * cus);
     // LDS bytes read per launch: blocks x threads x iterations x 4 reads x 16 B
     const double bytes_per_launch = (double)blocks * THREADS * iters * SLICES * 16.0;
     fprintf(stderr, "shared_read: device %s (%s), consume=%s blocks=%u threads=%d iterations=%d lds_per_block=%d B, %.3f GB per launch\n",

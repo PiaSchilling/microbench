@@ -1,10 +1,10 @@
 // ---- benchmark metadata ----
 // benchmark=gemm
-// level=2
+// level=3
 // component=GPU/Compute/VALU
 // description=Matrix multiplication C = A * B on the VALU (blocked with LDS tiles, or naive); K shifts the load between memory and compute
 // tags=gemm;lds
-// version=0.3.1
+// version=0.3.2
 // precisions=fp64,fp32,fp16,int8,int16,int32,int64
 // extra_build_flags=
 //
@@ -30,29 +30,13 @@
 // Details: docs/benchmarks.md#gemm
 // Interface: docs/benchmark_contract.md
 
-#include <hip/hip_runtime.h>
+#include "common/bench.h"
 #include <algorithm>
-#include <cerrno>
-#include <chrono>
 #include <climits>
-#include <cmath>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <random>
 #include <type_traits>
 #include <vector>
-
-#define HIP_CHECK(call)                                                        \
-    do {                                                                       \
-        hipError_t e_ = (call);                                                \
-        if (e_ != hipSuccess) {                                                \
-            fprintf(stderr, "HIP-Error: %s (%s:%d)\n",                         \
-                    hipGetErrorString(e_), __FILE__, __LINE__);                \
-            exit(1);                                                           \
-        }                                                                      \
-    } while (0)
 
 constexpr int TILE = 128;          // Kachelgroesse von C pro Workgroup (TILE x TILE)
 constexpr int LINE = 128;          // Cache-Line in Byte (MI300A)
@@ -124,16 +108,6 @@ __global__ __launch_bounds__(TPB) void gemm_naive(const T* A, const T* B, CT* C,
 static double now_s() {
     return std::chrono::duration<double>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-
-using mono_clock = std::chrono::steady_clock;  // CLOCK_MONOTONIC on Linux
-using unix_clock = std::chrono::system_clock;  // Unix time
-
-static long long mono_ns(mono_clock::time_point t) {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
-}
-static double unix_s(unix_clock::time_point t) {
-    return std::chrono::duration<double>(t.time_since_epoch()).count();
 }
 
 // Zufallswerte mit festem Seed. Floats: [-1, 1]. Integer: [-8, 8], damit auch bei grossem K
@@ -210,8 +184,7 @@ static int run(double duration, bool naive, int M, int N, int K,
     hipDeviceProp_t prop;
     HIP_CHECK(hipGetDeviceProperties(&prop, 0));
     char pci[32];
-    snprintf(pci, sizeof pci, "%04x:%02x:%02x.0",
-             (unsigned)prop.pciDomainID, (unsigned)prop.pciBusID, (unsigned)prop.pciDeviceID);
+    pci_bus_id(prop, pci, sizeof pci);
     fprintf(stderr, "gemm: device %s (%s), kernel=%s precision=%s acc=%s M=%d N=%d K=%d grid=%ux%u threads=%d\n",
             prop.name, pci, kernel, precision, acc_s, M, N, K, grid.x, grid.y, TPB);
 
@@ -316,15 +289,6 @@ static int run(double duration, bool naive, int M, int N, int K,
 // ---------------------------------------------------------------------------
 // Arguments (contract section 4)
 // ---------------------------------------------------------------------------
-
-static bool parse_double(const char* s, double* out) {
-    char* end;
-    errno = 0;
-    double v = strtod(s, &end);
-    if (errno || end == s || *end != '\0' || !std::isfinite(v)) return false;
-    *out = v;
-    return true;
-}
 
 // dimension: integer in [1, INT_MAX]
 static bool parse_dim(const char* s, int* out) {

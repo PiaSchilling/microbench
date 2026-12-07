@@ -9,24 +9,177 @@ benchmarks is described in `docs/benchmark_contract.md`.
 | [fma](#fma) | 1 | VALU | peak vector throughput per precision |
 | [mfma](#mfma) | 1 | Matrix Cores | peak matrix throughput per precision |
 | [smfma](#smfma) | 1 | Matrix Cores (sparse) | peak sparse matrix throughput per precision |
-| [copy](#copy) | 1 | L2, LLC, HBM | bandwidth (read + write, same pattern) |
-| [read](#read) | 1 | HBM | read bandwidth |
+| [read](#read) | 1 | L1, L2, LLC | read bandwidth per cache level (own kernel, 16-byte loads, no arithmetic) |
+| [read_nt](#read_nt) | 1 | HBM | read bandwidth (non-temporal loads) |
 | [write](#write) | 1 | L2, LLC, HBM | write bandwidth |
-| [cached_read](#cached_read) | 1 | L1, L2, LLC | read bandwidth per cache level (own kernel, 16-byte loads, no arithmetic) |
-| [chase](#chase) | 1 | L1, L2, LLC, HBM | load latency per memory level |
-| [gather](#gather) | 2 | L1, L2, LLC, HBM | bandwidth of irregular reads (random order) |
-| [scatter](#scatter) | 2 | L2, LLC, HBM | bandwidth of irregular writes (random order) |
+| [copy](#copy) | 1 | L2, LLC, HBM | bandwidth (read + write, same pattern) |
+| [chase](#chase) | 1 | L1, L2, LLC, HBM | load latency per memory level (reference value) |
 | [shared_read](#shared_read) | 1 | LDS | LDS read bandwidth |
-| [shared_read_rocprof_prefill](#shared_read_rocprof_prefill) | test | LDS | test only: LDS_bw after filling the LDS with a pattern |
-| [reuse](#reuse) | ref | L1, L2, LLC | reference only: rocprof-compute cache kernel, for comparison with cached_read |
+| [shared_write](#shared_write) | 1 | LDS | LDS write bandwidth |
+| [shared_copy](#shared_copy) | 1 | LDS | LDS bandwidth, read + write |
+| [shared_chase](#shared_chase) | 1 | LDS | LDS load latency (reference value) |
+| [read_compute](#read_compute) | 2 | VALU + L1, L2, LLC, HBM | arithmetic intensity sweep and operation type (`--ops_per_element`, `--op`) |
+| [gather](#gather) | 2 | L1, L2, LLC, HBM | irregular reads (strided or random order; L1 set conflicts) |
+| [scatter](#scatter) | 2 | L2, LLC, HBM | irregular writes (strided or random order) |
+| [shared_strided](#shared_strided) | 2 | LDS | LDS bank conflicts (`--stride_words`) |
+| [gemm](#gemm) | 3 | VALU, LDS, memory | dense linear algebra; load shifted between memory and compute via K |
+| [reuse](#reuse) | ref | L1, L2, LLC | reference only: rocprof-compute cache kernel, for comparison with read |
 | [shared_read_rocprof](#shared_read_rocprof) | ref | LDS | reference only: rocprof-compute LDS kernel, for comparison with shared_read |
-| [gemm](#gemm) | 2 | VALU, LDS, memory | load shifted between memory and compute via K |
+| [shared_read_rocprof_prefill](#shared_read_rocprof_prefill) | test | LDS | test only: LDS_bw after filling the LDS with a pattern |
+
+Level 2 parameters on Level 1 benchmarks: `--blocks` (parallelism) and `--values` (data values),
+see the two sections below. Reference and test kernels are in `src/experimental/` (run config
+`config/runs_experimental.cfg`), as are the experiments `l1_width`, `copy_unroll` and the
+example for new benchmarks `example_scale` (`docs/adding_a_benchmark.md`).
+
+## Names (renamed 2026-12-03)
+
+Benchmark names follow one scheme: `[memory space_]operation`. The memory space is omitted for
+global memory and `shared_` for the LDS; the operation says how the addresses are formed (direct
+and consecutive: `read`, `write`, `copy`; with a stride: `shared_strided`; indirect through an
+index array: `gather`, `scatter`; dependent on the previous value: `chase`). Order, memory level
+and degree are parameters, not part of the name. Run labels in `config/runs.cfg` are
+`<benchmark>_<level>_<parameter suffixes>`.
+
+Renamed on 2026-12-03 (source, kernel output and run labels; result directories measured before
+keep the old names):
+
+| Old name | New name | Why |
+|---|---|---|
+| `read` | `read_nt` | the rocprof-compute HBM kernel with non-temporal loads; the special case |
+| `cached_read` | `read` | the plain read with the memory level set by `--working_set_bytes`, as `copy` and `write` |
+| `shared_conflict` | `shared_strided` | names the addressing (stride), not its effect (bank conflicts) |
+| `intensity` | `read_compute` | names what the kernel does (read, then compute), not the lever |
+
+Run labels change the same way (`read_hbm` → `read_nt_hbm`, `cached_read_l2` → `read_l2`,
+`shared_conflict_s4` → `shared_strided_s4` (since 2026-12-07 `shared_strided_w4`), `intensity_fma_fp64_hbm_n8` →
+`read_compute_fma_fp64_hbm_n8` (since 2026-12-07 `_o8`)). Older entries in this file use the names valid at the time
+only where they quote a version history; everything else uses the new names.
+
+**Label suffixes (renamed 2026-12-07).** Every suffix has one meaning; `_s` and `_n` had two:
+
+| suffix | meaning | old suffix |
+|---|---|---|
+| `_l1` `_l2` `_llc` `_hbm` | memory level (via `--working_set_bytes`) | |
+| `_fp64` `_int8` … | precision (`--precision`) | |
+| `_fma` `_div` … | operation (`--op`, read_compute) | |
+| `_random` `_strided` | access pattern (`--pattern`, gather/scatter) | |
+| `_b<N>` | `--blocks` | |
+| `_v<mode>` | `--values` | |
+| `_k<K>` | gemm `--k` (M = N = 8192) | |
+| `_s<N>` | `--stride_bytes` (gather, scatter) | |
+| `_w<N>` | `--stride_words` (shared_strided) | `_s<N>` |
+| `_sq<N>` | gemm `--size` (square M = N = K) | `_s<N>` |
+| `_o<N>` | `--ops_per_element` (read_compute) | `_n<N>` |
+| `_n<N>` | number of lines = working set / stride (gather set conflicts) | |
+
+Result directories measured before carry the old labels; `analysis/suite_view.py` maps them to
+the new ones (`LABEL_RENAMES`).
+
+## Parallelism: `--blocks` (Level 2 sweep)
+
+All benchmarks except `chase` and `gemm` accept `--blocks <n>` (Level 1, and the Level 2 benchmarks
+`gather`, `scatter`, `read_compute`: what Level 1 can do, Level 2 can do as well), the number of thread blocks of 256
+threads. `chase` runs one wavefront by design; its parallelism lever is the number of independent
+chains (planned). `gemm` (Level 3) derives its grid from the matrix size (one block per tile).
+Without the option (or with `--blocks auto`) every benchmark runs its Level 1 grid, which
+fills the GPU: 128 blocks per CU (as in rocprof-compute; only 8 are resident at a time, the rest
+queue). On the MI300A (228 CUs) that is 29 184 blocks. (`fma` used 8 blocks per CU, exactly one
+round, until 0.8.0; that left the VALU at 91-93 % of its peak, see `fma`.)
+
+Fewer blocks lower the utilisation of the unit the kernel loads, in two ranges:
+
+- **At least one block per CU** (≥ 228 blocks): every CU works, but with fewer wavefronts to switch
+  between while one waits (for an instruction result or for memory). Units with a short latency
+  (VALU, L1) stay busy longer than units with a long latency (HBM: about 400 ns, many requests must
+  be in flight for the full bandwidth).
+- **Fewer than one block per CU** (< 228 blocks): whole CUs are idle; the active ones work as in
+  the Level 1 run. 114 blocks = half, 57 = a quarter of the GPU.
+
+The work per thread stays the same (fma, mfma, smfma, read, shared_read: operations or
+iterations per thread; copy and write in the cache runs: about 16 per thread), except for the
+large buffers: read, and copy and write above 64 MiB, pass over the whole buffer once per launch,
+so fewer threads do more iterations each. The
+reported values (`a_gflop`, `a_gbyte`) are computed from the actual grid; `e_blocks` in the JSON
+output gives it. Sweep runs in `config/runs.cfg` are named after the Level 1 run with the suffix
+`_b<blocks>` (e.g. `copy_hbm_b228`) and count as Level 2.
+
+## Data values: `--values` (Level 2)
+
+`fma`, `read`, `read_nt`, `copy` and `read_compute` accept `--values default|zero|const|random`
+(common option, `src/common/bench.h`). It changes only the input data (and for the multiply-add
+chains the kernel arguments a, b), never the measured kernel, so the Level 1 runs stay valid.
+Lever: bit toggle rate. Same instructions and the same utilisation can draw very different power
+(`fma` 0.4.0 with inf values: 530 W vs. 751 W in 0.5.0).
+
+| mode | raw memory (`read`, `read_nt`, `copy`) | numbers (`fma`, `read_compute`) |
+|---|---|---|
+| `default` | each benchmark's own data (unchanged): `read`/`copy` structured `value(e)`, `read_nt` 0xA5 | own data: floats 0.5 + (i % 1000) / 1000, integers hashed index |
+| `zero` | all bits 0 | input 0; multiply-add pair a = 1, b = 0 |
+| `const` | every byte 0xA5 | input 1; a = 1, b = 0 |
+| `random` | pseudo-random 64-bit words | pseudo-random in [0.5, 1.5) |
+
+- **Where `default` sits.** Only `read_nt` matches a mode exactly (`const`); integer `fma` is
+  statistically like `random` (hashed index). The others are *structured*: neighbouring elements
+  or lanes differ mostly in the low bits (`value(e)`; floats 0.001 apart), so their bit toggle rate
+  lies between `const` and `random`. Expected power: const ≤ default ≤ random.
+- **Why a = 1, b = 0 for zero/const.** The chains run `r = r·a + b`, then back with ai, bi. With
+  a = 1.3, b = 0.7 the values change in every instruction even if all inputs are equal (0 → 0.7
+  → 0 ...). With a = 1, b = 0 every chain keeps its start value: no bit changes over time and none
+  between lanes. Integer `fma` uses no constants (`r = r·r + r`): there `--values` only makes the
+  lanes equal or different.
+- **Why random floats in [0.5, 1.5) and not random bits.** Random bit patterns contain inf, NaN and
+  subnormal numbers, which change the power on their own; the lever would mix two effects.
+- `read_nt` already filled its buffer with 0xA5 (as rocprof-compute): its `default` equals `const`.
+  With `zero` every thread stores one 16-byte value to `src[0]` after its loop (the kernel's
+  keep-alive condition); negligible against the reads.
+- Not supported: `write` (the measured kernel computes the stored values itself; data from memory
+  would add reads), `mfma`/`smfma` (operands are constants inside the kernel; possible later by
+  loading them once before the loop), `chase` (the buffer holds the chain), `gather`/`scatter`,
+  LDS benchmarks.
+- Runs: `<Level 1 label>_v<mode>` in `config/runs.cfg`; the JSON field `e_values` reports the mode.
+
+**Measured 2026-12-07** (one repetition each; power limit 760 W, highest gfx clock 2100 MHz):
+
+| run | zero | const | random |
+|---|---|---|---|
+| `fma_fp64` | 57.6 TF · 701 W · 1999 MHz | 57.6 TF · 696 W · 2003 MHz | 44.9 TF · 753 W · 1576 MHz |
+| `fma_fp32` | 108.9 TF · 750 W · 1894 MHz | 109.1 TF · 750 W · 1894 MHz | 89.2 TF · 754 W · 1561 MHz |
+| `fma_int32` | 54.9 TOP/s · 749 W · 1909 MHz | 54.4 TOP/s · 749 W · 1894 MHz | 46.3 TOP/s · 752 W · 1620 MHz |
+| `read_l2` | 22.1 TB/s · 461 W | 22.0 TB/s · 468 W | 21.5 TB/s · 665 W |
+| `read_nt_hbm` | 4.12 TB/s · 676 W · 2079 MHz | 4.12 TB/s · 742 W · 2080 MHz | 4.12 TB/s · 757 W · 1756 MHz |
+| `copy_hbm` | 3.49 TB/s · 637 W | 3.46 TB/s · 694 W | 3.47 TB/s · 757 W · 2053 MHz |
+| `read_compute_fma_fp64_hbm_o64` | 46.7 TF · 2.92 TB/s · 1625 MHz | 44.9 TF · 2.81 TB/s · 1566 MHz | 37.1 TF · 2.32 TB/s · 1309 MHz |
+
+- **Same utilisation, different power or clock.** Every pair has the same instructions and (apart
+  from throttled runs) the same utilisation on all axes. Random data costs up to 200 W more
+  (`read_l2`: 461 → 665 W, +44 %) or, at the power limit, up to 28 % throughput (`fma_fp64`).
+- **Compute (`fma`):** zero = const (both without bit changes); random drives the run to the power
+  limit, the firmware lowers the clock (2000 → 1576 MHz), the VALU stays at ~98 % of its peak at
+  that clock. The Level 1 default (45.1 TF at 1582 MHz) equals random: the changing chain (×1.3)
+  toggles almost all mantissa bits whatever the inputs are.
+- **Memory:** zero < const < random at the same bandwidth. const has no bit changes between
+  elements but still costs 50-70 W more than zero (`read_nt` +66 W, `copy` +57 W): the value
+  itself matters, not only the toggling (zero detection somewhere in the path, or ones costing
+  more than zeros on the lines; not distinguishable with these three modes, a 0xFF pattern would).
+- **`read_nt_hbm` random:** at the power limit the GPU clock drops by 320 MHz with no loss of
+  bandwidth (memory-bound): the firmware already lowers the clock that costs nothing here; zero
+  and const run the same kernel at the full 2080 MHz.
+- **Mixed (`read_compute` at the ridge point):** all three at the power limit; random lowers the
+  clock to 1309 MHz and with it FLOP/s *and* bandwidth (-20 %); the HBM axis falls from 55 to
+  44 %. Here the data values move the run along the roofline.
+
 
 ## fma
 
 **Kernel.** Based on Guerreiro et al. (HPCA 2018, `computeKernel.cu`), ported to HIP. Each
-thread loads one value, runs four independent chains of `ops_per_element` multiply-adds and
-stores the sum. Accounting: 8 operations per iteration and thread.
+thread loads one value, runs four independent chains of `--iterations` multiply-adds and
+stores the sum. fp32 and fp16 use explicit two-element vectors, so each chain holds two values
+and every instruction is a packed multiply-add (`v_pk_fma_f32`, `v_pk_fma_f16`). Accounting:
+2 operations per multiply-add; per iteration and thread 8 operations (fp64, integers) or 16
+(fp32, fp16). `--iterations` only sets the
+length of one launch; it is not an intensity knob (one load and one store per thread and launch,
+so small values make the run launch-bound, not memory-bound).
 
 **Floating point (since 0.5.0).** The original chain `r = r*r + r` overflows to inf after 7
 (fp16), 10 (fp32) or 13 (fp64) iterations; afterwards the same value repeats, hardly any bits
@@ -44,9 +197,36 @@ because C++ promotes them to signed `int` (65535 × 65535 would overflow → und
 
 **Not included.** bf16 (no native VALU arithmetic on gfx942).
 
-**Known behaviour.** fp32 and fp16 use packed instructions (two values per lane). int64 has no
-native multiply-add; the compiler emits three instructions, and the VALU utilization counter
-exceeds 100 %.
+**Known behaviour.** int64 has no native multiply-add; the compiler emits three instructions,
+and the VALU utilization counter exceeds 100 %.
+
+**Changes in 0.8.0 and why (measurements 2026-12-02, fp64 unless noted).** 0.7.0 reached
+44.3 TFLOP/s at 1665 MHz, 91 % of the peak at that clock (228 CUs × 128 FLOP/clock); the
+`read_compute` benchmark (fma, 4096 operations per value) reached 46.4 TFLOP/s at 1602 MHz, 99 %.
+Found step by step:
+- Grid (main effect): 128 blocks per CU in many short rounds instead of 8 per CU in one round
+  (`--blocks 29184`, same work): 46.4 TFLOP/s. With one round the blocks are as long as the
+  launch, and CUs that finish early stay idle until the last block ends.
+- Eight chains instead of four: 44.8 TFLOP/s at 1660 MHz with the old grid, +2 points. Not kept:
+  with eight `uint8_t` chains the compiler packed the int8 values into 32-bit registers and spent
+  about two shift/or/perm instructions per multiply-add on unpacking (19.3 TOP/s instead of 55.7);
+  four chains as in Guerreiro's kernel keep the kernel simple. They must be named variables
+  (`r0`..`r3`) as in Guerreiro's kernel: an array `r[4]` of `uint8_t` was again packed into one
+  register (23.3 TOP/s); the integer loop is Guerreiro's loop unchanged.
+- fp32/fp16: packed explicitly as two-element vectors. Without the empty asm statement the
+  compiler kept the four constants in scalar registers and copied them to vector registers in every
+  pass (fp32: 22 moves per 16 `v_pk_fma_f32`, 42 % of the packed peak).
+- Loop counters count down to 0, so the loop condition is a scalar instruction.
+- Default `--iterations` 62500 (500000 / 8: 16 times as many blocks, twice the values per thread in
+  fp32/fp16; about the same work per launch).
+With eight chains and the new grid (intermediate state): fp64 98 %, fp32 98 %, fp16 99 % of the peak
+at the measured clock. To be confirmed with four chains.
+
+**History.** 0.8.0 (2026-12-02): grid 128 blocks per CU instead of 8, explicit packing for
+fp32/fp16 with the constants in vector registers, loop counters count down; still four chains;
+default `--iterations` 62500. Results before 0.8.0 are below the peak (fp64 about 9 %, fp32 more).
+0.7.0 (2026-12-02): `--ops_per_element` renamed to `--iterations` (same name as in
+`mfma`, `smfma`, `read`, `shared_read`); JSON field `e_ops_per_element` → `e_loop_iterations`.
 
 ## mfma
 
@@ -70,6 +250,9 @@ Kept as in rocprof-compute for now, to compare with its roofline peak.
 no verification (the store only prevents dead-code elimination; `verify_ok = null`). fp8 on
 gfx942 is the "fnuz" variant (AMD comment in `benchmark_gfx942.py`). License: MIT (notice in
 the source file).
+
+**History.** 0.4.0 (2026-12-02): `--iters` renamed to `--iterations`, JSON field `e_iters` →
+`e_loop_iterations` (same names in all benchmarks).
 
 **tf32 (own addition, version 0.2.0).** rocprof-compute has no tf32 kernel. `mfma_xf32` follows the
 same pattern as `mfma_f32` with `__builtin_amdgcn_mfma_f32_32x32x4_xf32` (expected
@@ -103,6 +286,9 @@ instruction name (fp16/bf16: 32768, int8/fp8: 65536 per instruction). Expected: 
 **Local ISA check (2026-11-24).** The four kernels, rewritten in plain C with the same builtins and
 compiled with clang 18 for gfx942, emit the expected `v_smfmac_*` instructions in the loop (23 VGPRs,
 no scratch, occupancy 8 waves per SIMD). To be confirmed with hipcc on the node.
+
+**History.** 0.3.0 (2026-12-02): `--iters` renamed to `--iterations`, JSON field `e_iters` →
+`e_loop_iterations` (same names in all benchmarks).
 
 ## copy
 
@@ -142,7 +328,7 @@ elements, fixed grid with grid-stride loop and repetitions per launch, `--workin
 instead of `--elements`, runs for L2 and LLC, full verification. 0.5.0 (2026-11-25): 32-bit byte offsets instead of 64-bit indices. Up to 0.3.0: one `double` per
 thread, 100 launches per synchronization, HBM only (copy_hbm 3.76 TB/s, 2 GiB).
 
-## read
+## read_nt
 
 **Kernel.** `HBM_bw`, taken from the roofline benchmark of rocprofiler-compute,
 github.com/ROCm/rocm-systems, branch develop, commit 787f6e7 (2026-11-17),
@@ -166,12 +352,12 @@ License: MIT (notice in the source file).
 
 ## write
 
-**Kernel.** Own implementation, the counterpart of `read`. The threads store 16-byte elements
+**Kernel.** Own implementation, the counterpart of `read_nt`. The threads store 16-byte elements
 (`uint4`, expected `global_store_dwordx4`) in a grid-stride loop; neighbouring lanes write
 neighbouring elements (coalesced). Nothing is read and there is no arithmetic (`a_gflop = 0`).
 Normal stores (not non-temporal), so the memory level is selected by the buffer size.
 
-**Grid and memory level.** Fixed grid as in `read` and `gather`: 128 blocks per CU × 256 threads.
+**Grid and memory level.** Fixed grid as in `read_nt` and `gather`: 128 blocks per CU × 256 threads.
 `--working_set_bytes` selects the level, as in `gather`: buffers up to 64 MiB are written in a whole
 number of rounds per launch (about 16 stores per thread, always the same value per element), larger
 buffers once per launch. No L1 run: the L1 is write-through, stores go on to the L2 (confirmed
@@ -190,7 +376,7 @@ besides `value()`. Inner loop (local clang 18 check, gfx942): 11 → 8 VALU inst
 **Verification.** Every element holds a value derived from its byte offset (`value(off)`, since 0.2.0;
 0.1.0: from the element index); after the timed loop the whole buffer is compared on the host.
 
-## cached_read
+## read
 
 **Kernel.** Own implementation, read counterpart of `write` and `copy` for the cache levels. All
 blocks read the same buffer of `--working_set_bytes` (a power of two) with 16-byte loads (`uint4`,
@@ -205,7 +391,7 @@ per 4 loads (local clang check). The loaded values only feed an empty `asm volat
 `shared_read --consume asm`): the compiler must perform every read, but no arithmetic follows.
 
 **History.** 0.1.0 (2026-11-25): start element `tid + 64 · iteration`; neighbouring wavefronts
-re-read each other's data one iteration later, so `cached_read_llc` (64 MiB) was served mostly by
+re-read each other's data one iteration later, so `read_llc` (64 MiB) was served mostly by
 the L2 (20.6 TB/s, L2 68 %, beyond L2 69 %) instead of the Infinity Cache. 0.2.0 (2026-11-26):
 block-wise sweep with pseudo-random start positions.
 
@@ -213,9 +399,9 @@ block-wise sweep with pseudo-random start positions.
 therefore VALU-bound for the L1 (VALU 97 %; AMD's own comment in the source notes the cost).
 
 **Grid and levels.** Fixed grid (128 blocks per CU × 256 threads), `--iterations` (default 1000)
-sets the launch length (blocks × 256 × iterations × 4 × 16 B per launch). Runs: `cached_read_l1`
-16 KiB (L1: 32 KiB per CU), `cached_read_l2` 2 MiB (L2: 4 MiB per XCD), `cached_read_llc` 64 MiB
-(Infinity Cache). HBM reads: `read`.
+sets the launch length (blocks × 256 × iterations × 4 × 16 B per launch). Runs: `read_l1`
+16 KiB (L1: 32 KiB per CU), `read_l2` 2 MiB (L2: 4 MiB per XCD), `read_llc` 64 MiB
+(Infinity Cache). HBM reads: `read_nt`.
 
 **Verification.** The buffer is filled with `value(e)` by a setup kernel. Block 0 writes per thread
 the XOR of the 16 words of the last iteration, the host recomputes it; all other blocks store only
@@ -223,10 +409,10 @@ if their result equals a magic value, so the loop cannot be removed in any block
 
 ## reuse
 
-*Source in `src/experimental/`, not built by default: move it to `src/` and uncomment its runs in `config/runs.cfg` to run it.*
+*Source in `src/experimental/`, not built by default: build and run it with `config/runs_experimental.cfg` (`--src-dir src/experimental`).*
 
-**Reference only, not part of the coverage analysis** (since 2026-11-26). The runs in `runs.cfg`
-are named `ref_reuse_l1`, `ref_reuse_l2`, `ref_reuse_llc`. `cached_read` reaches the same
+**Reference only, not part of the coverage analysis** (since 2026-11-26). The runs in `runs_experimental.cfg`
+are named `ref_reuse_l1`, `ref_reuse_l2`, `ref_reuse_llc`. `read` reaches the same
 bandwidth on all three levels with VALU ≈ 0 (L1: 260 W less) and replaces it as the Level 1
 benchmark for the cache levels.
 
@@ -266,7 +452,7 @@ the vector L1 (not the scalar cache).
 
 **Level 2.** Level 1 drives one path with the ideal access to its maximum; deliberate deviations
 from the ideal (irregular order, partial lines, expensive operations, conflicts) are Level 2.
-gather reaches no new maximum: on L1 and L2 it loads the same units as `cached_read` and `copy`,
+gather reaches no new maximum: on L1 and L2 it loads the same units as `read` and `copy`,
 with less useful data per request.
 
 **Kernel.** Own implementation. The threads read elements of the table `t` at the addresses
@@ -277,11 +463,11 @@ where every access depends on the previous one. Gather/scatter as an access type
 code has no license).
 
 **Index.** The index visits every `stride`-th element of `t` exactly once (default stride 128 B =
-one access per cache line), in a random permutation (Fisher–Yates, fixed seed), without
-duplicates. Until 0.3.0 there was also `--pattern strided` (the same lines in address order);
-removed in 0.4.0, see *Strided order (removed)* below.
+one access per cache line). `--pattern strided`: the lines in address order. `--pattern random`
+(default): the same lines in a random permutation (Fisher–Yates, fixed seed), without duplicates.
+Both orders touch the same lines with the same number of accesses; only the order differs.
 
-**Grid and memory level.** Fixed grid as in `read` and `reuse`: 128 blocks per CU × 256 threads,
+**Grid and memory level.** Fixed grid as in `read_nt` and `reuse`: 128 blocks per CU × 256 threads,
 independent of the table size. The threads run a grid-stride loop over the accesses `k` of one
 launch; access `k` reads `t[idx[k mod n]]` (`n` = index length; the position is advanced
 incrementally, without a division per access). The memory level is selected by
@@ -293,7 +479,7 @@ incrementally, without a division per access). The memory level is selected by
 - larger tables (HBM): every element once per launch.
 
 **Element width.** 16-byte elements (`uint4`, expected `global_load_dwordx4`), the widest load per
-lane, as in all Level 1 memory benchmarks (`read`, `write`, `shared_read`): Level 1 drives the path
+lane, as in all Level 1 memory benchmarks (`read_nt`, `write`, `shared_read`): Level 1 drives the path
 to its maximum. For irregular accesses the limit is the number of requests (one cache line per
 access), not the data width; 16 B per request gives the most useful data at that request rate. The
 sums are integer adds (`a_gflop = 0`). Up to version 0.2.0: 8-byte `double` elements.
@@ -310,7 +496,7 @@ dominate the nominal bytes; compare such runs by `d_gaccess_per_s`. The extra fi
 accesses per launch). A sample with a fixed step is not enough: with `g mod n = 0` every thread
 visits only one index position, so a sample can miss whole positions.
 
-**Strided order (removed in 0.4.0).** Measured 2026-11-25 (0.3.0, stride 128 B): strided and
+**Strided vs. random.** Measured 2026-11-25 (stride 128 B): strided and
 random differ by < 5 % on every level, for gather and scatter. Stride sweep 2026-11-26 (gather, L2
 2 MiB and HBM 4 GiB, strided / random):
 
@@ -323,10 +509,52 @@ random differ by < 5 % on every level, for gather and scatter. Stride sweep 2026
 | 4096 B | 3.66 / 3.34 | (invalid: 1 M accesses per launch, result stores dominate, 128 MiB of lines fit the Infinity Cache) |
 
 Below 128 B strided accesses share cache lines (factor ≈ accesses per line: 16 B coalesced like
-`read`, 64 B two per line); from 128 B on every access touches its own line in both orders and the
+`read_nt`, 64 B two per line); from 128 B on every access touches its own line in both orders and the
 order does not matter, in the caches and in HBM; 4096 B on the L2 shows no channel or set conflict
-effect. A strided order therefore adds nothing: coalesced it duplicates `read`/`cached_read`, and
-partly used lines are a separate inefficiency.
+effect. The Level 2 runs therefore use the random order. The strided order matters below 128 B:
+at 16 B it is coalesced (like `read_nt`/`read`), at 32–64 B the lines are only partly used.
+Runs (2026-12-03): `gather_random_<level>` / `scatter_random_<level>` (stride 128 B) and a stride
+sweep `gather_strided_<level>_s<16|32|64|128>` / `scatter_strided_...`, the global-memory
+counterpart of `shared_strided_w*` (renamed from `gather_<level>` / `scatter_<level>`).
+
+**Stride sweep (measured 2026-12-03, one repetition, profile mode).** Useful bandwidth in TB/s,
+power in W:
+
+| level | s16 | s32 | s64 | s128 | power s16 → s128 |
+|---|---|---|---|---|---|
+| L1 (16 KiB) | 22.2 | 22.2 | 15.1 | 8.7 | 749 → 446 |
+| L2 (2 MiB) | 18.5 | 11.9 | 6.6 | 3.6 | 758 → 485 |
+| LLC (64 MiB) | 4.2 | 2.4 | 1.3 | 0.70 | 536 → 453 |
+| HBM (4 GiB) | 3.6 | 2.0 | 1.1 | 0.62 | 758 → 708 |
+
+From s32 on the bandwidth halves with every doubling of the stride (line rate × used share of the
+line; exact on LLC and HBM). On the L1, s16 and s32 are equal: there the limit at s16 is not the
+line rate but something else (probably address processing per clock, cf. the `l1_width`
+experiment); open, not followed up. On HBM the power hardly falls (758 → 708 W) while the useful
+bandwidth drops to a sixth: the memory stays busy, most of it with unused bytes. Energy per useful
+byte: 0.21 nJ/B at s16, 1.14 nJ/B at s128 (5.5×).
+
+**L1 cache set conflicts (measured 2026-12-03).** Same number of lines `n` (= working set /
+stride), stride 128 B vs. 4 KiB (runs `gather_strided_n<lines>_s<stride>`), TB/s:
+
+| lines (touched) | s128 | s4096 |
+|---|---|---|
+| 64 (8 KiB) | 8.66 | 3.85 |
+| 128 (16 KiB) | 8.66 | 4.25 |
+| 256 (32 KiB) | 8.52 | 3.67 |
+| 2048 (256 KiB) | 4.58 | 3.42 |
+
+A 4 KiB stride uses only every 32nd cache set (set = line number mod number of sets), so fewer
+lines fit; at 4 KiB already 64 lines (8 KiB) miss the 32 KiB L1. Counters at 512 lines (per
+dispatch, same L1 accesses in both): requests to the L2 (`TCC_REQ`) 26 % of the L1 accesses at
+s128, 82 % at s4096; L2 → HBM requests (`TCC_EA0_RDREQ`) near zero in both, so the L2 shows no set
+conflict (probably address hashing). Same data, 2.3× bandwidth and ≈ 90 W less power. General
+rule: used sets = sets / gcd(stride in lines, sets); conflicts once n > used sets × ways (the same
+gcd rule as LDS bank conflicts). n = 2048 does not fit the L1 in either case (cross-check).
+
+**History.** 0.4.0 (2026-11-26) removed `--pattern strided` after the measurements above; 0.5.0
+(2026-12-01) restored it for the partly-used-line case (32–64 B); 0.6.0 (2026-12-02) added
+`--blocks` (common option, as the Level 1 benchmarks).
 
 ## scatter
 
@@ -339,7 +567,7 @@ Up to version 0.2.0 the kernel also read a sequential stream `b` (`t[idx[k]] = b
 two access patterns and was removed.
 
 **Index, grid, memory level.** Exactly as in `gather`: the index visits every `stride`-th element
-of `t` once, as a random permutation (same seed; strided order removed in 0.4.0, see `gather`); fixed
+of `t` once, in address order (`strided`) or as a random permutation (`random`, default, same seed); fixed
 grid of 128 blocks per CU × 256 threads; tables up to 64 MiB are written in a whole number of
 rounds per launch (about 16 accesses per thread), larger ones once per launch. In the cache runs
 the same element of `t` is therefore written several times per launch, always with the same value
@@ -353,6 +581,24 @@ what the hardware moves (partial-line writes, possibly read-for-ownership) shows
 **Verification.** Every word of `t` is initialised with `0xFFFFFFFF`. After the timed loop the
 whole table is compared with the expected one: `t[idx[k]] == value(k)` for every `k`, and every other element still
 untouched. This also detects writes to wrong positions.
+
+**Stride sweep (measured 2026-12-03, one repetition, profile mode).** Useful bandwidth in TB/s:
+
+| level | s16 | s32 | s64 | s128 |
+|---|---|---|---|---|
+| L2 (2 MiB) | 9.1 | 4.8 | 2.5 | 2.6 |
+| LLC (64 MiB) | 4.2 | 1.9 | 1.2 | 1.2 |
+| HBM (4 GiB) | 3.6 | 0.98 | 0.51 | 0.39 |
+
+Differs from `gather` in two points (hypotheses, not yet checked):
+- L2 and LLC: s64 ≈ s128. For writes the unit seems to be the write request, not the line
+  (fits the 32-byte write requests seen in the value validation).
+- HBM: s16 → s32 falls by 3.6×, not 2×. A partly written line may need a read before the write
+  (read-modify-write, e.g. for ECC). Check: HBM read requests (`TCC_EA0_RDREQ`) of scatter should
+  rise from s32 on.
+The power values jump between neighbouring strides (L2 s32 573 W, s64 343 W); one repetition only.
+
+**History.** 0.6.0 (2026-12-02) added `--blocks` (common option, as the Level 1 benchmarks).
 
 ## shared_read
 
@@ -370,14 +616,14 @@ cannot remove the reads:
   The compiler must perform every read in every iteration but emits no instruction for the use,
   so the VALU stays close to 0 and the run is a pure LDS point.
 - `sum`: the values are summed with three-operand adds (expected `v_add3_u32`, two VALU
-  instructions per read; measured VALU ≈ 40 %), as in version 0.1.0. Run `test_shared_read_sum`;
+  instructions per read; measured VALU ≈ 40 %), as in version 0.1.0. Run `test_shared_read_sum` (`config/runs_experimental.cfg`);
   compared with `asm` it separates the power of the VALU from that of the LDS reads.
 
 Why not a dependent chain like `shared_read_rocprof` (`index = buf[index]`), only with 16 B: then
 every wavefront has only one read in flight, and whether the LDS is saturated depends on the
 latency and the occupancy; that is the principle of `chase`, not of a bandwidth benchmark.
 
-**Grid.** Fixed grid as in `read` and `gather`: 128 blocks per CU × 256 threads. With 16 KiB per
+**Grid.** Fixed grid as in `read_nt` and `gather`: 128 blocks per CU × 256 threads. With 16 KiB per
 block, 4 blocks (16 wavefronts) fit on a CU at the same time (64 KiB LDS per CU).
 `--iterations` (default 1000) sets the launch length: per launch
 blocks × 256 × iterations × 4 × 16 B (≈ 0.48 TB on the MI300A, a few milliseconds).
@@ -396,9 +642,102 @@ chain and counts 4 B per read, so it measures the LDS access rate rather than th
 the original also reads out of bounds (result depends on leftover LDS contents, see
 `shared_read_rocprof_prefill`). It is kept as a reference run for comparison.
 
+## shared_write
+
+**Kernel.** Write counterpart of `shared_read` (own implementation). Every block (256 threads) writes
+16 KiB of LDS per iteration: every thread writes four 16-byte elements (`ds_write_b128`), one in each
+4 KiB quarter, consecutive lanes write consecutive elements (no bank conflicts). Theoretical peak as
+for reads: 128 B per clock and CU.
+
+**Same addresses in every iteration.** Unlike `shared_read` the start element does not move: every
+element is written by exactly one thread, so the content after the loop is defined. With moving
+addresses, wavefronts that are at different iterations would write the same element in an undefined
+order. For stores there is nothing to hoist, so moving addresses are not needed.
+
+**Keeping the stores.** The stored values are never read inside the loop, so the compiler could drop
+or merge them. An empty `asm volatile("" ::: "memory")` after the four stores tells it that memory
+may be read there; it emits no instruction. Local ISA check (clang 18, gfx942, plain C with the same
+loop): 4 `ds_write_b128` and 4 `v_add_u32` per iteration.
+
+**Data.** The written value changes in every iteration (four adds of constant increments per
+thread), so the stored bits keep changing.
+
+**Write bandwidth (measured 2026-12-02).** 37 TB/s at 2060 MHz, 61 % of the read peak
+(`shared_read`: 59 TB/s, 99 %). The LDS is busy 61 % of the time, no bank conflicts. Not the kernel:
+a variant with two register sets written in turn (so that the adds of the next iteration never change
+registers that pending writes still read) gave the same 61 %. Probably a property of the hardware
+for 16-byte writes; for Level 1 this is still the write pole (the maximum reached). Open: narrower
+writes (8 or 4 B per lane) would show whether the width matters (candidate `shared_narrow`).
+
+**Verification.** After the loop and a barrier every thread reads back its four elements; block 0
+compares them with the value of its last iteration on the host.
+
+## shared_copy
+
+**Kernel.** LDS counterpart of `copy` (own implementation): the same access pattern on both sides,
+mixed read and write traffic on one path (Level 1 rule). Every block uses 16 KiB of LDS, an 8 KiB
+source (filled once) and an 8 KiB destination (4 blocks per CU, as `shared_read`). Per iteration
+every thread reads two 16-byte elements of the source as in `shared_read` (start element moves by
+one wavefront per iteration) and writes them to its two own destination elements as in
+`shared_write` (fixed addresses). An empty `asm volatile("" ::: "memory")` keeps every read and
+write. Local ISA check (clang 18, gfx942): 2 `ds_read_b128`, 2 `ds_write_b128` per iteration; each
+write waits for its read (`s_waitcnt lgkmcnt`), as in any copy, hidden by the other wavefronts.
+
+**Accounting.** Bytes = read + written (as `copy`). Expected between `shared_write` (37 TB/s) and
+`shared_read` (59 TB/s), if reads and writes share the LDS bandwidth.
+
+**Verification.** After the loop every thread reads back its two destination elements; block 0
+compares them with the source elements of its last iteration.
+
+## shared_strided
+
+**Purpose (Level 2).** Lever "LDS access quality": bank conflicts, as in the AMD HIP performance
+guidelines and Eschweiler et al. (PDP 2011). Written by the author (kernel structure) and completed
+with AI assistance (index masking, verification, host part).
+
+**Background.** The LDS has 32 banks of 4 bytes. Byte address `a` lies in word `a / 4` and bank
+`(a / 4) % 32`; one bank delivers one word per clock. If several lanes of a wavefront need different
+words of the same bank, they are served one after the other (bank conflict). Two lanes reading the
+same word are no conflict (broadcast).
+
+**Kernel.** Every block fills 16 KiB of LDS (4096 words) once. Lane `l` (`threadIdx.x % 64`) reads
+word `l × stride` plus a shift of one word per iteration (keeps the compiler from hoisting the reads;
+shifting all lanes by one bank does not change the conflict pattern). Four reads per thread and
+iteration, 256 words apart (256 % 32 = 0: the same banks, the same conflict degree). The base is
+masked once per iteration to [0, 2048) (2048 % 32 = 0: the wrap-around does not change the bank;
+stride ≤ 32 keeps 63 × 32 = 2016 below 2048, so no two lanes wrap onto the same word); the four reads
+use constant offsets. Local ISA check (clang 18, gfx942): two `ds_read2st64_b32` (two reads each)
+and three VALU instructions per iteration. 4-byte reads instead of 16 bytes: only then does one lane
+map to exactly one bank.
+
+**Parameter.** `--stride_words 0 … 32`. Conflict degree = gcd(stride, 32): 1 and odd strides none,
+2 → 2-way, 4 → 4-way, … 32 → 32-way; 0 = broadcast. The degree is written to the JSON
+(`e_conflict_degree`). Reference point: stride 1 of this benchmark (not `shared_read`, which reads
+16 bytes per lane). Bytes counted: useful bytes (4 per read); `SQ_LDS_BANK_CONFLICT` shows the
+conflict cycles.
+
+**Verification.** Block 0: xor of the four words of the last iteration against the host reference.
+
+## shared_chase
+
+**Kernel.** LDS counterpart of `chase` (own implementation). One block of 256 threads copies a
+random chain (a single cycle through all nodes, Sattolo, as in `chase`) from global memory into the
+LDS; then one thread follows it. The chain stores byte offsets, so every loaded value is directly the
+address of the next load: per access one `ds_read_b32` and a wait, no address computation (local ISA
+check, clang 18, gfx942). `--nodes` (default 4096 = 16 KiB, at most 16384 = 64 KiB), `--accesses`
+(default 10^6).
+
+**What it measures.** The LDS load latency, `d_ns_per_access` (cycles: × the measured clock). The
+LDS has no cache lines and no levels, so the number of nodes should not matter; the random order only
+keeps the hardware and compiler from predicting addresses. The copy into the LDS (at most 64 KiB) is
+part of every launch but small compared with 10^6 dependent loads.
+
+**Level.** Reference value of Level 1, like the latency of `chase` (no utilisation axis; it sits at
+the origin of the resource space, like `chase`).
+
 ## shared_read_rocprof_prefill
 
-*Source in `src/experimental/`, not built by default: move it to `src/` and uncomment its runs in `config/runs.cfg` to run it.*
+*Source in `src/experimental/`, not built by default: build and run it with `config/runs_experimental.cfg` (`--src-dir src/experimental`).*
 
 **Test only, not part of the coverage analysis.** Runs the unchanged `LDS_bw` kernel (see
 `shared_read_rocprof`) after a prefill kernel has written the whole LDS of every CU
@@ -422,7 +761,7 @@ zero/garbage-independent.
 
 ## shared_read_rocprof
 
-*Source in `src/experimental/`, not built by default: move it to `src/` and uncomment its runs in `config/runs.cfg` to run it.*
+*Source in `src/experimental/`, not built by default: build and run it with `config/runs_experimental.cfg` (`--src-dir src/experimental`).*
 
 **Reference only, not part of the coverage analysis.** The run in `runs.cfg` is named
 `ref_shared_read_rocprof`.
@@ -455,10 +794,50 @@ not change the number. Different result: the AMD reference value is distorted by
 counting (4 B counted per 1-byte read) is a separate, questionable but explainable choice (one 4-byte
 bank slot per access, as in the rocprof-compute counter formula), not a bug.
 
+## read_compute
+
+**Purpose (Level 2).** Changes one quantity, the arithmetic intensity, so that a run moves from
+the memory pole (`read`, or `read_nt` for HBM) to the compute pole (`fma`) on a chosen memory
+level. The intensity as the knob follows Guerreiro et al. (HPCA 2018); there the occupancy is a
+measured quantity, here `--blocks` sets it as a separate lever. Replaces the planned `sfu`
+benchmark (Uwe's divide, sqrt, exp, log, sin loops) via `--op`.
+
+**Kernel.** Access as in `read`: four independent 16-byte reads per thread and iteration,
+one in each quarter of a buffer shared by all blocks; `--working_set_bytes` selects L1, L2, LLC or
+HBM (sizes as in `read`: 16 KiB, 2 MiB, 64 MiB; HBM: 4 GiB as in `read_nt`, the upper limit). Every loaded value (2 per read in fp64, 4 in fp32, so 8 or 16 independent values per thread
+and iteration) gets `--ops_per_element` operations; the loop over the operations is outside, the
+loop over the values inside, so the values form independent chains. The processed values are
+summed (one add per value, not counted); block 0 writes the sum of its last iteration for the
+verification, all other blocks only store if the total equals an impossible value.
+
+**Operations.**
+- `fma`: pairs of multiply-adds that undo each other (`x·a + b`, `x·ai + bi`, as in `fma`);
+  values stay bounded. 2 operations per multiply-add.
+- `div`, `sqrt`, `exp`, `sin`, `log`: `s += f(y)`, `y += d` with `d = 2^-20` (a new argument per
+  call; a chain would run away for exp and converge for sqrt). 1 operation per call; the two adds
+  per call are not counted. Standard (accurate) functions as real code uses them: in fp64 and
+  partly in fp32 these are instruction sequences, not one hardware instruction (check the ISA).
+  `ops_per_element` ≤ 10^7 keeps `y` below about 11, so `exp` cannot overflow in fp32.
+
+**Accounting.** Bytes = bytes read by the threads (as `read`). Intensity of `fma`:
+`2 · ops_per_element / sizeof(T)` (fp64: ops_per_element / 4). Expected ridge point on HBM in fp64:
+about 61.3 TFLOP/s (228 CUs × 128 FLOP/clock × 2.1 GHz) / 5.3 TB/s ≈ 12 FLOP/B, i.e.
+ops_per_element ≈ 46 (on the measured clock and bandwidth, not the nominal ones, it shifts).
+
+**Self-check.** `--ops_per_element 0` should reach the bandwidth of `read` on the same level
+(the added sum costs one VALU add per value); a large value with `--op fma` the throughput of
+`fma` in the same precision (fp32: packed `v_pk_fma_f32`, as in `fma`).
+
+**Verification.** Block 0 against a host reference (same fused multiply-adds, so `fma` is exact;
+special functions with a relative tolerance of 1e-9 in fp64 and 1e-4 in fp32). Skipped
+(`verify_ok = null`) if the host would need more than about 2·10^9 operations.
+
+**Not included (yet).** `--values` (data values), MFMA instead of VALU, fp16.
+
 ## gemm
 
 **Kernel.** Matrix multiplication `C = A * B` on the VALU (no Matrix Cores), blocked or naive.
-Level 2: K shifts the load between memory (small K) and compute (large K).
+Level 3 (since 2026-12-01; metadata 0.3.2): K shifts the load between memory (small K) and compute (large K).
 
 | `--precision` | `--accumulate` | input | accumulation | output |
 |---|---|---|---|---|

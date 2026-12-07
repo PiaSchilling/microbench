@@ -25,26 +25,10 @@
 // Details: docs/benchmarks.md#chase
 // Interface: docs/benchmark_contract.md
 
-#include <hip/hip_runtime.h>
-#include <cerrno>
-#include <chrono>
-#include <cmath>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
+#include "common/bench.h"
 #include <numeric>
 #include <random>
 #include <vector>
-
-#define HIP_CHECK(call)                                                        \
-    do {                                                                       \
-        hipError_t e_ = (call);                                                \
-        if (e_ != hipSuccess) {                                                \
-            fprintf(stderr, "HIP error: %s (%s:%d)\n",                         \
-                    hipGetErrorString(e_), __FILE__, __LINE__);                \
-            exit(1);                                                           \
-        }                                                                      \
-    } while (0)
 
 __global__ void chase(const unsigned int* next, unsigned int* out, long accesses) {
     unsigned int j = 0;
@@ -53,35 +37,6 @@ __global__ void chase(const unsigned int* next, unsigned int* out, long accesses
                                      // from treating the access as uniform and routing it
                                      // through the scalar cache (s_load)
     out[0] = j;                      // prevents dead-code elimination
-}
-
-using mono_clock = std::chrono::steady_clock;  // CLOCK_MONOTONIC on Linux
-using unix_clock = std::chrono::system_clock;  // Unix time
-
-static long long mono_ns(mono_clock::time_point t) {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
-}
-static double unix_s(unix_clock::time_point t) {
-    return std::chrono::duration<double>(t.time_since_epoch()).count();
-}
-
-static bool parse_double(const char* s, double* out) {
-    char* end;
-    errno = 0;
-    double v = strtod(s, &end);
-    if (errno || end == s || *end != '\0' || !std::isfinite(v)) return false;
-    *out = v;
-    return true;
-}
-
-static bool parse_ull(const char* s, unsigned long long* out) {
-    char* end;
-    errno = 0;
-    if (*s == '-') return false;
-    unsigned long long v = strtoull(s, &end, 10);
-    if (errno || end == s || *end != '\0') return false;
-    *out = v;
-    return true;
 }
 
 int main(int argc, char** argv) {
@@ -141,8 +96,7 @@ int main(int argc, char** argv) {
     hipDeviceProp_t prop;
     HIP_CHECK(hipGetDeviceProperties(&prop, 0));
     char pci[32];
-    snprintf(pci, sizeof pci, "%04x:%02x:%02x.0",
-             (unsigned)prop.pciDomainID, (unsigned)prop.pciBusID, (unsigned)prop.pciDeviceID);
+    pci_bus_id(prop, pci, sizeof pci);
 
     // Random cycle through all nodes (Sattolo): every node is visited exactly once before
     // the chain starts again. Random, so that no prefetcher can help.

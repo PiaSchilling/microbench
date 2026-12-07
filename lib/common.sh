@@ -140,6 +140,8 @@ comp_load() {
             arch | gpus | precisions) ;;
             lds_bytes_per_cu | l1_bytes_per_cu | l2_bytes_per_xcd | llc_bytes | hbm_bytes)
                 is_uint "${COMP[$k]}" || add_error "$file: $k must be an integer (bytes)" ;;
+            power_limit_w | gfx_clk_max_mhz)
+                is_uint "${COMP[$k]}" || add_error "$file: $k must be an integer" ;;
             *) add_error "$file: unknown key '$k'" ;;
         esac
     done

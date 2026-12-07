@@ -100,7 +100,7 @@ Options:
   --pause <s>           pause between runs        (default: check ${MODE_PAUSE[check]}, profile ${MODE_PAUSE[profile]}, production ${MODE_PAUSE[production]})
   --repeat <n>          repetitions, run in rounds (default: 1)
   --shuffle [<seed>]    shuffle the order within each round (default seed: $DEFAULT_SEED)
-  --only <l1,l2,...>    run only these labels
+  --only <l1,l2,...>    run only these labels; shell patterns allowed, quoted: --only 'read_compute*'
   --device <n>          GPU index, set as HIP_VISIBLE_DEVICES (default: 0)
   --timeout <s>         per-run timeout           (default: duration x $TIMEOUT_FACTOR + $TIMEOUT_OFFSET)
   --sample-interval <ms> telemetry interval       (default: $SAMPLE_INTERVAL; profile/production)
@@ -319,18 +319,34 @@ parse_runs() {
     ((${#RUN_LABEL[@]})) || add_error "$file: no runs defined"
 }
 
-# selects the benchmarks specified via the --only parameter 
+# select_runs: the runs given with --only (labels or shell patterns such as
+# 'read_compute*', comma-separated); all runs without --only. A run selected by
+# several entries is taken once.
 select_runs() {
-    local l i
+    local l i found
     local -a want
+    local -A taken=()
     if [[ -z $ONLY ]]; then
         for i in "${!RUN_LABEL[@]}"; do SEL+=("$i"); done
         return
     fi
     IFS=, read -r -a want <<<"$ONLY"
     for l in "${want[@]}"; do
-        if [[ -v LABEL_IDX[$l] ]]; then SEL+=("${LABEL_IDX[$l]}")
-        else add_error "--only: label '$l' not found in $CONFIG"; fi
+        if [[ $l == *[*?[]* ]]; then                 # pattern: all matching labels, in config order
+            found=0
+            for i in "${!RUN_LABEL[@]}"; do
+                # shellcheck disable=SC2053  # $l is a pattern on purpose
+                [[ ${RUN_LABEL[i]} == $l ]] || continue
+                found=1
+                [[ -v taken[$i] ]] || { SEL+=("$i"); taken[$i]=1; }
+            done
+            ((found)) || add_error "--only: pattern '$l' matches no label in $CONFIG"
+        elif [[ -v LABEL_IDX[$l] ]]; then
+            i=${LABEL_IDX[$l]}
+            [[ -v taken[$i] ]] || { SEL+=("$i"); taken[$i]=1; }
+        else
+            add_error "--only: label '$l' not found in $CONFIG"
+        fi
     done
 }
 
@@ -628,6 +644,9 @@ prepare() {
         copied[$b]=1
         cp -- "$SRC_DIR/$b.cpp" "$RESDIR/config/src/"
     done
+    if [[ -d $SRC_DIR/common ]]; then                # shared header of the benchmarks
+        cp -R -- "$SRC_DIR/common" "$RESDIR/config/src/"
+    fi
     : >"$RESDIR/results.jsonl"
 }
 
@@ -737,7 +756,8 @@ telemetry_for_run() {
     # only the part of the file written since shortly before the run
     from=$((TEL_LINES > 300 ? TEL_LINES - 300 : 1))
     line=$(tail -n +"$from" "$TELEMETRY" | awk -F, -v header="$TEL_HEADER" -v t0="$t0" -v t1="$t1" \
-        -v bdf="$bdf" -v cut="$dir/telemetry_roi.csv" -f "$LIB/json.awk" -f "$LIB/telemetry.awk")
+        -v bdf="$bdf" -v cut="$dir/telemetry_roi.csv" -v plim="${COMP[power_limit_w]:-}" \
+        -v fmax="${COMP[gfx_clk_max_mhz]:-}" -f "$LIB/json.awk" -f "$LIB/telemetry.awk")
     if [[ -z $line ]]; then
         TEL_REASON="no samples for device $bdf around the ROI"
         return
@@ -853,11 +873,20 @@ run_passes() {
 
 # throttle_note: after a run, point out power throttling (from the telemetry of pass 0)
 # when the GPU was at the power limit for more than THROTTLE_WARN_PCT % of the ROI;
-# then the hardware limited the run, not the kernel (clock below max_sclk).
+# then the hardware limited the run, not the kernel (clock below max_sclk). Without the
+# firmware counters (null) the estimate m_power_limited (power and clock) is used.
 THROTTLE_WARN_PCT=5
 throttle_note() {
     local ppt clk re='"m_ppt_viol_pct":([0-9.eE+-]+)' re2='"m_avg_gfx_clk_mhz":([0-9.eE+-]+)'
-    [[ $MFRAG =~ $re ]] || return 0
+    if [[ ! $MFRAG =~ $re ]]; then
+        [[ $MFRAG == *'"m_power_limited":1'* ]] || return 0
+        clk="?"
+        [[ $MFRAG =~ $re2 ]] && clk=$(awk -v v="${BASH_REMATCH[1]}" 'BEGIN { printf "%.0f", v }')
+        printf '%*s-> at the power limit (estimated from power and clock), avg clock %s MHz\n' \
+            $((LW + 2)) '' "$clk" >&2
+        log "       at the power limit (estimated from power and clock), avg clock $clk MHz"
+        return 0
+    fi
     ppt=${BASH_REMATCH[1]}
     clk="?"
     [[ $MFRAG =~ $re2 ]] && clk=$(awk -v v="${BASH_REMATCH[1]}" 'BEGIN { printf "%.0f", v }')
