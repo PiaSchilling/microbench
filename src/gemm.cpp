@@ -1,10 +1,10 @@
 // ---- benchmark metadata ----
 // benchmark=gemm
-// level=2
+// level=3
 // component=GPU/Compute/VALU
 // description=Matrix multiplication C = A * B on the VALU (blocked with LDS tiles, or naive); K shifts the load between memory and compute
 // tags=gemm;lds
-// version=0.3.1
+// version=0.3.2
 // precisions=fp64,fp32,fp16,int8,int16,int32,int64
 // extra_build_flags=
 //

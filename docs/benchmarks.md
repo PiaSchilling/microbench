@@ -9,18 +9,28 @@ benchmarks is described in `docs/benchmark_contract.md`.
 | [fma](#fma) | 1 | VALU | peak vector throughput per precision |
 | [mfma](#mfma) | 1 | Matrix Cores | peak matrix throughput per precision |
 | [smfma](#smfma) | 1 | Matrix Cores (sparse) | peak sparse matrix throughput per precision |
-| [copy](#copy) | 1 | L2, LLC, HBM | bandwidth (read + write, same pattern) |
-| [read_nt](#read_nt) | 1 | HBM | read bandwidth |
-| [write](#write) | 1 | L2, LLC, HBM | write bandwidth |
 | [read](#read) | 1 | L1, L2, LLC | read bandwidth per cache level (own kernel, 16-byte loads, no arithmetic) |
-| [chase](#chase) | 1 | L1, L2, LLC, HBM | load latency per memory level |
-| [gather](#gather) | 2 | L1, L2, LLC, HBM | bandwidth of irregular reads (strided or random order) |
-| [scatter](#scatter) | 2 | L2, LLC, HBM | bandwidth of irregular writes (strided or random order) |
+| [read_nt](#read_nt) | 1 | HBM | read bandwidth (non-temporal loads) |
+| [write](#write) | 1 | L2, LLC, HBM | write bandwidth |
+| [copy](#copy) | 1 | L2, LLC, HBM | bandwidth (read + write, same pattern) |
+| [chase](#chase) | 1 | L1, L2, LLC, HBM | load latency per memory level (reference value) |
 | [shared_read](#shared_read) | 1 | LDS | LDS read bandwidth |
-| [shared_read_rocprof_prefill](#shared_read_rocprof_prefill) | test | LDS | test only: LDS_bw after filling the LDS with a pattern |
+| [shared_write](#shared_write) | 1 | LDS | LDS write bandwidth |
+| [shared_copy](#shared_copy) | 1 | LDS | LDS bandwidth, read + write |
+| [shared_chase](#shared_chase) | 1 | LDS | LDS load latency (reference value) |
+| [read_compute](#read_compute) | 2 | VALU + L1, L2, LLC, HBM | arithmetic intensity sweep and operation type (`--ops_per_element`, `--op`) |
+| [gather](#gather) | 2 | L1, L2, LLC, HBM | irregular reads (strided or random order; L1 set conflicts) |
+| [scatter](#scatter) | 2 | L2, LLC, HBM | irregular writes (strided or random order) |
+| [shared_strided](#shared_strided) | 2 | LDS | LDS bank conflicts (`--stride_words`) |
+| [gemm](#gemm) | 3 | VALU, LDS, memory | dense linear algebra; load shifted between memory and compute via K |
 | [reuse](#reuse) | ref | L1, L2, LLC | reference only: rocprof-compute cache kernel, for comparison with read |
 | [shared_read_rocprof](#shared_read_rocprof) | ref | LDS | reference only: rocprof-compute LDS kernel, for comparison with shared_read |
-| [gemm](#gemm) | 2 | VALU, LDS, memory | load shifted between memory and compute via K |
+| [shared_read_rocprof_prefill](#shared_read_rocprof_prefill) | test | LDS | test only: LDS_bw after filling the LDS with a pattern |
+
+Level 2 parameters on Level 1 benchmarks: `--blocks` (parallelism) and `--values` (data values),
+see the two sections below. Reference and test kernels are in `src/experimental/` (run config
+`config/runs_experimental.cfg`), as are the experiments `l1_width`, `copy_unroll` and the
+example for new benchmarks `example_scale` (`docs/adding_a_benchmark.md`).
 
 ## Names (renamed 2026-12-03)
 
@@ -42,9 +52,29 @@ keep the old names):
 | `intensity` | `read_compute` | names what the kernel does (read, then compute), not the lever |
 
 Run labels change the same way (`read_hbm` → `read_nt_hbm`, `cached_read_l2` → `read_l2`,
-`shared_conflict_s4` → `shared_strided_s4`, `intensity_fma_fp64_hbm_n8` →
-`read_compute_fma_fp64_hbm_n8`). Older entries in this file use the names valid at the time
+`shared_conflict_s4` → `shared_strided_s4` (since 2026-12-07 `shared_strided_w4`), `intensity_fma_fp64_hbm_n8` →
+`read_compute_fma_fp64_hbm_n8` (since 2026-12-07 `_o8`)). Older entries in this file use the names valid at the time
 only where they quote a version history; everything else uses the new names.
+
+**Label suffixes (renamed 2026-12-07).** Every suffix has one meaning; `_s` and `_n` had two:
+
+| suffix | meaning | old suffix |
+|---|---|---|
+| `_l1` `_l2` `_llc` `_hbm` | memory level (via `--working_set_bytes`) | |
+| `_fp64` `_int8` … | precision (`--precision`) | |
+| `_fma` `_div` … | operation (`--op`, read_compute) | |
+| `_random` `_strided` | access pattern (`--pattern`, gather/scatter) | |
+| `_b<N>` | `--blocks` | |
+| `_v<mode>` | `--values` | |
+| `_k<K>` | gemm `--k` (M = N = 8192) | |
+| `_s<N>` | `--stride_bytes` (gather, scatter) | |
+| `_w<N>` | `--stride_words` (shared_strided) | `_s<N>` |
+| `_sq<N>` | gemm `--size` (square M = N = K) | `_s<N>` |
+| `_o<N>` | `--ops_per_element` (read_compute) | `_n<N>` |
+| `_n<N>` | number of lines = working set / stride (gather set conflicts) | |
+
+Result directories measured before carry the old labels; `analysis/suite_view.py` maps them to
+the new ones (`LABEL_RENAMES`).
 
 ## Parallelism: `--blocks` (Level 2 sweep)
 
@@ -119,7 +149,7 @@ Lever: bit toggle rate. Same instructions and the same utilisation can draw very
 | `read_l2` | 22.1 TB/s · 461 W | 22.0 TB/s · 468 W | 21.5 TB/s · 665 W |
 | `read_nt_hbm` | 4.12 TB/s · 676 W · 2079 MHz | 4.12 TB/s · 742 W · 2080 MHz | 4.12 TB/s · 757 W · 1756 MHz |
 | `copy_hbm` | 3.49 TB/s · 637 W | 3.46 TB/s · 694 W | 3.47 TB/s · 757 W · 2053 MHz |
-| `read_compute_fma_fp64_hbm_n64` | 46.7 TF · 2.92 TB/s · 1625 MHz | 44.9 TF · 2.81 TB/s · 1566 MHz | 37.1 TF · 2.32 TB/s · 1309 MHz |
+| `read_compute_fma_fp64_hbm_o64` | 46.7 TF · 2.92 TB/s · 1625 MHz | 44.9 TF · 2.81 TB/s · 1566 MHz | 37.1 TF · 2.32 TB/s · 1309 MHz |
 
 - **Same utilisation, different power or clock.** Every pair has the same instructions and (apart
   from throttled runs) the same utilisation on all axes. Random data costs up to 200 W more
@@ -485,7 +515,7 @@ effect. The Level 2 runs therefore use the random order. The strided order matte
 at 16 B it is coalesced (like `read_nt`/`read`), at 32–64 B the lines are only partly used.
 Runs (2026-12-03): `gather_random_<level>` / `scatter_random_<level>` (stride 128 B) and a stride
 sweep `gather_strided_<level>_s<16|32|64|128>` / `scatter_strided_...`, the global-memory
-counterpart of `shared_strided_s*` (renamed from `gather_<level>` / `scatter_<level>`).
+counterpart of `shared_strided_w*` (renamed from `gather_<level>` / `scatter_<level>`).
 
 **Stride sweep (measured 2026-12-03, one repetition, profile mode).** Useful bandwidth in TB/s,
 power in W:
@@ -807,7 +837,7 @@ special functions with a relative tolerance of 1e-9 in fp64 and 1e-4 in fp32). S
 ## gemm
 
 **Kernel.** Matrix multiplication `C = A * B` on the VALU (no Matrix Cores), blocked or naive.
-Level 2: K shifts the load between memory (small K) and compute (large K).
+Level 3 (since 2026-12-01; metadata 0.3.2): K shifts the load between memory (small K) and compute (large K).
 
 | `--precision` | `--accumulate` | input | accumulation | output |
 |---|---|---|---|---|
