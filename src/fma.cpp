@@ -4,7 +4,7 @@
 // component=GPU/Compute/VALU
 // description=Four independent FMA chains per thread (fp32/fp16: four packed chains of two values) with bounded, changing values; compute pole of the design space
 // tags=compute-bound;valu
-// version=0.8.0
+// version=0.9.0
 // precisions=fp64,fp32,fp16,int64,int32,int16,int8
 // extra_build_flags=
 //
@@ -12,6 +12,7 @@
 // param.duration=required|> 0 (seconds)|Length of the timed loop
 // param.iterations=62500|>= 1|Multiply-adds per chain and thread; sets the length of one launch. Not an intensity knob: each thread loads and stores one element per launch, so small values make the run launch-bound, not memory-bound (intensity sweep: benchmark read_compute)
 // param.precision=fp64|see precisions|Data type of the computation (integers are unsigned)
+// param.values=default|default, zero, const, random|Input data (Level 2 data-value lever): default = values 0.5 ... 1.5 by index (floats) or hashed (integers) with the changing multiply-add pair; zero / const = input 0 / 1 in every thread and a = 1, b = 0, so the chains keep their values (no bit changes over time or between lanes; integers: lanes equal only); random = pseudo-random input per thread (floats in [0.5, 1.5)) with the changing pair
 // param.blocks=auto|auto or 1 ... 1048576|Number of thread blocks (256 threads each); auto = 128 per CU (32 wavefronts per CU resident, the rest in further rounds), fills the GPU (Level 1). Fewer blocks leave wave slots or whole CUs idle (Level 2 parallelism sweep; 228 = one block per CU on the MI300A)
 //
 // # Expectations (profile mode). To be confirmed with a disassembly (--save-temps)
@@ -153,7 +154,8 @@ static T make_value(size_t i) {
 }
 
 template <typename T>
-static int run(double duration, long N, const char* precision, unsigned long long blocks_arg) {
+static int run(double duration, long N, const char* precision, unsigned long long blocks_arg,
+               ValueMode vm) {
     constexpr bool is_int = std::is_integral<T>::value;
     const char* op_type = is_int ? "iop" : "flop";
     const char* unit    = is_int ? "GIop/s" : "GFlop/s";
@@ -166,12 +168,13 @@ static int run(double duration, long N, const char* precision, unsigned long lon
     const int threads = 256;
     const int blocks = blocks_arg ? (int)blocks_arg : BLOCKS_PER_CU * prop.multiProcessorCount;
     const size_t total = (size_t)blocks * threads;
-    fprintf(stderr, "fma: device %s (%s), precision=%s blocks=%d threads=%d\n",
-            prop.name, pci, precision, blocks, threads);
+    fprintf(stderr, "fma: device %s (%s), precision=%s blocks=%d threads=%d values=%s\n",
+            prop.name, pci, precision, blocks, threads, value_mode_name(vm));
 
     T* h_A = (T*)malloc(total * sizeof(T));
     if (!h_A) { fprintf(stderr, "host memory allocation failed\n"); return 1; }
-    for (size_t i = 0; i < total; ++i) h_A[i] = make_value<T>(i);
+    for (size_t i = 0; i < total; ++i)
+        h_A[i] = vm == VALUES_DEFAULT ? make_value<T>(i) : number_value<T>(i, vm);
 
     T *d_A, *d_B;
     HIP_CHECK(hipMalloc(&d_A, total * sizeof(T)));
@@ -179,8 +182,10 @@ static int run(double duration, long N, const char* precision, unsigned long lon
     HIP_CHECK(hipMemcpy(d_A, h_A, total * sizeof(T), hipMemcpyHostToDevice));
 
     // Constants of the FMA pair (floating point only), computed in double and
-    // converted to T; passed as kernel arguments (see header).
-    const double a_d = 1.3, b_d = 0.7;
+    // converted to T; passed as kernel arguments (see header). --values zero /
+    // const: a = 1, b = 0, so every chain keeps its start value.
+    const bool still = vm == VALUES_ZERO || vm == VALUES_CONST;
+    const double a_d = still ? 1.0 : 1.3, b_d = still ? 0.0 : 0.7;
     const T a = (T)a_d, b = (T)b_d, ai = (T)(1.0 / a_d), bi = (T)(-b_d / a_d);
 
     // Warmup (not part of the ROI)
@@ -236,10 +241,10 @@ static int run(double duration, long N, const char* precision, unsigned long lon
            "\"d_gflop_per_s\": %.9g, \"d_gbyte_per_s\": %.9g, "
            "\"verify_ok\": %s, "
            "\"precision\": \"%s\", \"op_type\": \"%s\", "
-           "\"e_blocks\": %d, \"e_threads\": %d, \"e_loop_iterations\": %ld}\n",
+           "\"e_blocks\": %d, \"e_threads\": %d, \"e_loop_iterations\": %ld, \"e_values\": \"%s\"}\n",
            elapsed, launches, unix_s(u0), unix_s(u1), mono_ns(t0), mono_ns(t1), pci,
            a_gflop, a_gbyte, a_intensity, a_gflop / elapsed, a_gbyte / elapsed,
-           verify, precision, op_type, blocks, threads, N);
+           verify, precision, op_type, blocks, threads, N, value_mode_name(vm));
     fflush(stdout);
 
     HIP_CHECK(hipFree(d_A));
@@ -259,7 +264,8 @@ int main(int argc, char** argv) {
     long N = 62500;                         // = --iterations
     const char* precision = "fp64";
     bool check = false, have_duration = false, have_ops = false, have_prec = false;
-    CommonOptions common;                          // --blocks etc. (common/bench.h)
+    CommonOptions common;                          // --blocks, --values (common/bench.h)
+    common.allow_values = true;
 
     for (int i = 1; i < argc; ++i) {
         const char* key = argv[i];
@@ -304,11 +310,11 @@ int main(int argc, char** argv) {
 
     if (check) return 0;                    // arguments valid, no GPU access
 
-    if (!strcmp(precision, "fp64"))  return run<double>(duration, N, "fp64", common.blocks);
-    if (!strcmp(precision, "fp32"))  return run<float>(duration, N, "fp32", common.blocks);
-    if (!strcmp(precision, "fp16"))  return run<_Float16>(duration, N, "fp16", common.blocks);
-    if (!strcmp(precision, "int64")) return run<uint64_t>(duration, N, "int64", common.blocks);
-    if (!strcmp(precision, "int32")) return run<uint32_t>(duration, N, "int32", common.blocks);
-    if (!strcmp(precision, "int16")) return run<uint16_t>(duration, N, "int16", common.blocks);
-    return run<uint8_t>(duration, N, "int8", common.blocks);
+    if (!strcmp(precision, "fp64"))  return run<double>(duration, N, "fp64", common.blocks, common.values);
+    if (!strcmp(precision, "fp32"))  return run<float>(duration, N, "fp32", common.blocks, common.values);
+    if (!strcmp(precision, "fp16"))  return run<_Float16>(duration, N, "fp16", common.blocks, common.values);
+    if (!strcmp(precision, "int64")) return run<uint64_t>(duration, N, "int64", common.blocks, common.values);
+    if (!strcmp(precision, "int32")) return run<uint32_t>(duration, N, "int32", common.blocks, common.values);
+    if (!strcmp(precision, "int16")) return run<uint16_t>(duration, N, "int16", common.blocks, common.values);
+    return run<uint8_t>(duration, N, "int8", common.blocks, common.values);
 }

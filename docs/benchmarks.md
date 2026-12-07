@@ -74,6 +74,41 @@ reported values (`a_gflop`, `a_gbyte`) are computed from the actual grid; `e_blo
 output gives it. Sweep runs in `config/runs.cfg` are named after the Level 1 run with the suffix
 `_b<blocks>` (e.g. `copy_hbm_b228`) and count as Level 2.
 
+## Data values: `--values` (Level 2)
+
+`fma`, `read`, `read_nt`, `copy` and `read_compute` accept `--values default|zero|const|random`
+(common option, `src/common/bench.h`). It changes only the input data (and for the multiply-add
+chains the kernel arguments a, b), never the measured kernel, so the Level 1 runs stay valid.
+Lever: bit toggle rate. Same instructions and the same utilisation can draw very different power
+(`fma` 0.4.0 with inf values: 530 W vs. 751 W in 0.5.0).
+
+| mode | raw memory (`read`, `read_nt`, `copy`) | numbers (`fma`, `read_compute`) |
+|---|---|---|
+| `default` | each benchmark's own data (unchanged): `read`/`copy` structured `value(e)`, `read_nt` 0xA5 | own data: floats 0.5 + (i % 1000) / 1000, integers hashed index |
+| `zero` | all bits 0 | input 0; multiply-add pair a = 1, b = 0 |
+| `const` | every byte 0xA5 | input 1; a = 1, b = 0 |
+| `random` | pseudo-random 64-bit words | pseudo-random in [0.5, 1.5) |
+
+- **Where `default` sits.** Only `read_nt` matches a mode exactly (`const`); integer `fma` is
+  statistically like `random` (hashed index). The others are *structured*: neighbouring elements
+  or lanes differ mostly in the low bits (`value(e)`; floats 0.001 apart), so their bit toggle rate
+  lies between `const` and `random`. Expected power: const ≤ default ≤ random.
+- **Why a = 1, b = 0 for zero/const.** The chains run `r = r·a + b`, then back with ai, bi. With
+  a = 1.3, b = 0.7 the values change in every instruction even if all inputs are equal (0 → 0.7
+  → 0 ...). With a = 1, b = 0 every chain keeps its start value: no bit changes over time and none
+  between lanes. Integer `fma` uses no constants (`r = r·r + r`): there `--values` only makes the
+  lanes equal or different.
+- **Why random floats in [0.5, 1.5) and not random bits.** Random bit patterns contain inf, NaN and
+  subnormal numbers, which change the power on their own; the lever would mix two effects.
+- `read_nt` already filled its buffer with 0xA5 (as rocprof-compute): its `default` equals `const`.
+  With `zero` every thread stores one 16-byte value to `src[0]` after its loop (the kernel's
+  keep-alive condition); negligible against the reads.
+- Not supported: `write` (the measured kernel computes the stored values itself; data from memory
+  would add reads), `mfma`/`smfma` (operands are constants inside the kernel; possible later by
+  loading them once before the loop), `chase` (the buffer holds the chain), `gather`/`scatter`,
+  LDS benchmarks.
+- Runs: `<Level 1 label>_v<mode>` in `config/runs.cfg`; the JSON field `e_values` reports the mode.
+
 ## fma
 
 **Kernel.** Based on Guerreiro et al. (HPCA 2018, `computeKernel.cu`), ported to HIP. Each
@@ -313,9 +348,9 @@ if their result equals a magic value, so the loop cannot be removed in any block
 
 ## reuse
 
-*Source in `src/experimental/`, not built by default: move it to `src/` and uncomment its runs in `config/runs.cfg` to run it.*
+*Source in `src/experimental/`, not built by default: build and run it with `config/runs_experimental.cfg` (`--src-dir src/experimental`).*
 
-**Reference only, not part of the coverage analysis** (since 2026-11-26). The runs in `runs.cfg`
+**Reference only, not part of the coverage analysis** (since 2026-11-26). The runs in `runs_experimental.cfg`
 are named `ref_reuse_l1`, `ref_reuse_l2`, `ref_reuse_llc`. `read` reaches the same
 bandwidth on all three levels with VALU ≈ 0 (L1: 260 W less) and replaces it as the Level 1
 benchmark for the cache levels.
@@ -421,6 +456,41 @@ Runs (2026-12-03): `gather_random_<level>` / `scatter_random_<level>` (stride 12
 sweep `gather_strided_<level>_s<16|32|64|128>` / `scatter_strided_...`, the global-memory
 counterpart of `shared_strided_s*` (renamed from `gather_<level>` / `scatter_<level>`).
 
+**Stride sweep (measured 2026-12-03, one repetition, profile mode).** Useful bandwidth in TB/s,
+power in W:
+
+| level | s16 | s32 | s64 | s128 | power s16 → s128 |
+|---|---|---|---|---|---|
+| L1 (16 KiB) | 22.2 | 22.2 | 15.1 | 8.7 | 749 → 446 |
+| L2 (2 MiB) | 18.5 | 11.9 | 6.6 | 3.6 | 758 → 485 |
+| LLC (64 MiB) | 4.2 | 2.4 | 1.3 | 0.70 | 536 → 453 |
+| HBM (4 GiB) | 3.6 | 2.0 | 1.1 | 0.62 | 758 → 708 |
+
+From s32 on the bandwidth halves with every doubling of the stride (line rate × used share of the
+line; exact on LLC and HBM). On the L1, s16 and s32 are equal: there the limit at s16 is not the
+line rate but something else (probably address processing per clock, cf. the `l1_width`
+experiment); open, not followed up. On HBM the power hardly falls (758 → 708 W) while the useful
+bandwidth drops to a sixth: the memory stays busy, most of it with unused bytes. Energy per useful
+byte: 0.21 nJ/B at s16, 1.14 nJ/B at s128 (5.5×).
+
+**L1 cache set conflicts (measured 2026-12-03).** Same number of lines `n` (= working set /
+stride), stride 128 B vs. 4 KiB (runs `gather_strided_n<lines>_s<stride>`), TB/s:
+
+| lines (touched) | s128 | s4096 |
+|---|---|---|
+| 64 (8 KiB) | 8.66 | 3.85 |
+| 128 (16 KiB) | 8.66 | 4.25 |
+| 256 (32 KiB) | 8.52 | 3.67 |
+| 2048 (256 KiB) | 4.58 | 3.42 |
+
+A 4 KiB stride uses only every 32nd cache set (set = line number mod number of sets), so fewer
+lines fit; at 4 KiB already 64 lines (8 KiB) miss the 32 KiB L1. Counters at 512 lines (per
+dispatch, same L1 accesses in both): requests to the L2 (`TCC_REQ`) 26 % of the L1 accesses at
+s128, 82 % at s4096; L2 → HBM requests (`TCC_EA0_RDREQ`) near zero in both, so the L2 shows no set
+conflict (probably address hashing). Same data, 2.3× bandwidth and ≈ 90 W less power. General
+rule: used sets = sets / gcd(stride in lines, sets); conflicts once n > used sets × ways (the same
+gcd rule as LDS bank conflicts). n = 2048 does not fit the L1 in either case (cross-check).
+
 **History.** 0.4.0 (2026-11-26) removed `--pattern strided` after the measurements above; 0.5.0
 (2026-12-01) restored it for the partly-used-line case (32–64 B); 0.6.0 (2026-12-02) added
 `--blocks` (common option, as the Level 1 benchmarks).
@@ -451,6 +521,22 @@ what the hardware moves (partial-line writes, possibly read-for-ownership) shows
 whole table is compared with the expected one: `t[idx[k]] == value(k)` for every `k`, and every other element still
 untouched. This also detects writes to wrong positions.
 
+**Stride sweep (measured 2026-12-03, one repetition, profile mode).** Useful bandwidth in TB/s:
+
+| level | s16 | s32 | s64 | s128 |
+|---|---|---|---|---|
+| L2 (2 MiB) | 9.1 | 4.8 | 2.5 | 2.6 |
+| LLC (64 MiB) | 4.2 | 1.9 | 1.2 | 1.2 |
+| HBM (4 GiB) | 3.6 | 0.98 | 0.51 | 0.39 |
+
+Differs from `gather` in two points (hypotheses, not yet checked):
+- L2 and LLC: s64 ≈ s128. For writes the unit seems to be the write request, not the line
+  (fits the 32-byte write requests seen in the value validation).
+- HBM: s16 → s32 falls by 3.6×, not 2×. A partly written line may need a read before the write
+  (read-modify-write, e.g. for ECC). Check: HBM read requests (`TCC_EA0_RDREQ`) of scatter should
+  rise from s32 on.
+The power values jump between neighbouring strides (L2 s32 573 W, s64 343 W); one repetition only.
+
 **History.** 0.6.0 (2026-12-02) added `--blocks` (common option, as the Level 1 benchmarks).
 
 ## shared_read
@@ -469,7 +555,7 @@ cannot remove the reads:
   The compiler must perform every read in every iteration but emits no instruction for the use,
   so the VALU stays close to 0 and the run is a pure LDS point.
 - `sum`: the values are summed with three-operand adds (expected `v_add3_u32`, two VALU
-  instructions per read; measured VALU ≈ 40 %), as in version 0.1.0. Run `test_shared_read_sum`;
+  instructions per read; measured VALU ≈ 40 %), as in version 0.1.0. Run `test_shared_read_sum` (`config/runs_experimental.cfg`);
   compared with `asm` it separates the power of the VALU from that of the LDS reads.
 
 Why not a dependent chain like `shared_read_rocprof` (`index = buf[index]`), only with 16 B: then
@@ -590,7 +676,7 @@ the origin of the resource space, like `chase`).
 
 ## shared_read_rocprof_prefill
 
-*Source in `src/experimental/`, not built by default: move it to `src/` and uncomment its runs in `config/runs.cfg` to run it.*
+*Source in `src/experimental/`, not built by default: build and run it with `config/runs_experimental.cfg` (`--src-dir src/experimental`).*
 
 **Test only, not part of the coverage analysis.** Runs the unchanged `LDS_bw` kernel (see
 `shared_read_rocprof`) after a prefill kernel has written the whole LDS of every CU
@@ -614,7 +700,7 @@ zero/garbage-independent.
 
 ## shared_read_rocprof
 
-*Source in `src/experimental/`, not built by default: move it to `src/` and uncomment its runs in `config/runs.cfg` to run it.*
+*Source in `src/experimental/`, not built by default: build and run it with `config/runs_experimental.cfg` (`--src-dir src/experimental`).*
 
 **Reference only, not part of the coverage analysis.** The run in `runs.cfg` is named
 `ref_shared_read_rocprof`.

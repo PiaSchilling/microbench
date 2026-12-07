@@ -4,13 +4,14 @@
 // component=GPU/Memory/Bandwidth
 // description=Independent 16-byte reads from a buffer shared by all blocks (global_load_dwordx4), consecutive addresses per wavefront, values only marked as used (no arithmetic); read bandwidth of the cache level the buffer fits in (L1, L2, LLC)
 // tags=memory-bound;bandwidth;read-only;cache
-// version=0.3.0
+// version=0.4.0
 // extra_build_flags=
 //
 // # param.<name>=<default>|<valid values>|<effect>
 // param.duration=required|> 0 (seconds)|Length of the timed loop
 // param.working_set_bytes=16384|power of two, >= 16384, <= 1073741824|Size of the shared buffer; selects the cache level (L1 32 KiB per CU, L2 4 MiB per XCD, LLC 256 MiB)
 // param.iterations=1000|>= 1|Loop iterations per thread and launch (4 reads of 16 B each); controls the launch length
+// param.values=default|default, zero, const, random|Buffer contents (Level 2 data-value lever): default = value(e) pattern by index; zero = all bits 0; const = every byte 0xA5; random = pseudo-random words. Changes only the data, not the kernel
 // param.blocks=auto|auto or 1 ... 1048576|Number of thread blocks (256 threads each); auto = 128 per CU, fills the GPU (Level 1). Fewer blocks leave wave slots or whole CUs idle (Level 2 parallelism sweep; 228 = one block per CU on the MI300A)
 //
 // # Expectations (profile mode). To be confirmed with a disassembly (--save-temps).
@@ -107,14 +108,15 @@ __global__ void read_kernel(const uint4* __restrict__ buf, unsigned quarter, int
     else if (r == MAGIC) out[THREADS] = r;
 }
 
-// Host reference of r for thread t of block 0 (start offset 0)
-static unsigned reference(unsigned t, unsigned quarter, int iters) {
+// Host reference of r for thread t of block 0 (start offset 0); buf = host copy
+// of the buffer as filled before the timed region
+static unsigned reference(const std::vector<uint4>& buf, unsigned t, unsigned quarter, int iters) {
     const unsigned mask = quarter * ELEM_BYTES - 1;
     const unsigned off = (block_start(0) + t * ELEM_BYTES + (unsigned)(iters - 1) * STEP_BYTES) & mask;
     const unsigned e = off / ELEM_BYTES;
     unsigned r = 0;
     for (int s = 0; s < SLICES; ++s) {
-        const uint4 v = value(e + s * quarter);
+        const uint4 v = buf[e + s * quarter];
         r ^= v.x ^ v.y ^ v.z ^ v.w;
     }
     return r;
@@ -128,7 +130,8 @@ int main(int argc, char** argv) {
     double duration = 0;
     unsigned long long ws = 16384, iters_arg = 1000;
     bool check = false, have_duration = false, have_ws = false, have_iters = false;
-    CommonOptions common;                          // --blocks etc. (common/bench.h)
+    CommonOptions common;                          // --blocks, --values (common/bench.h)
+    common.allow_values = true;
 
     // ---- arguments (contract section 4) ----
     for (int i = 1; i < argc; ++i) {
@@ -176,17 +179,23 @@ int main(int argc, char** argv) {
     const unsigned quarter = n / SLICES;
     // bytes read per launch: blocks x threads x iterations x 4 reads x 16 B
     const double bytes_per_launch = (double)blocks * THREADS * iters * SLICES * ELEM_BYTES;
-    fprintf(stderr, "read: device %s (%s), buffer=%llu B elements=%u blocks=%u threads=%d iterations=%d, %.3f GB per launch\n",
-            prop.name, pci, ws, n, blocks, THREADS, iters, bytes_per_launch / 1e9);
+    fprintf(stderr, "read: device %s (%s), buffer=%llu B elements=%u blocks=%u threads=%d iterations=%d values=%s, %.3f GB per launch\n",
+            prop.name, pci, ws, n, blocks, THREADS, iters, value_mode_name(common.values), bytes_per_launch / 1e9);
 
     uint4* d_buf;
     unsigned* d_out;
     HIP_CHECK(hipMalloc(&d_buf, ws));
     HIP_CHECK(hipMalloc(&d_out, (THREADS + 1) * sizeof(unsigned)));
     HIP_CHECK(hipMemset(d_out, 0, (THREADS + 1) * sizeof(unsigned)));
-    hipLaunchKernelGGL(fill_kernel, dim3(blocks), dim3(THREADS), 0, 0, d_buf, n);
-    HIP_CHECK(hipGetLastError());
-    HIP_CHECK(hipDeviceSynchronize());
+    if (common.values == VALUES_DEFAULT) {
+        hipLaunchKernelGGL(fill_kernel, dim3(blocks), dim3(THREADS), 0, 0, d_buf, n);
+        HIP_CHECK(hipGetLastError());
+        HIP_CHECK(hipDeviceSynchronize());
+    } else {
+        fill_bytes(d_buf, ws, common.values);
+    }
+    std::vector<uint4> h_buf(n);                     // for the verification
+    HIP_CHECK(hipMemcpy(h_buf.data(), d_buf, ws, hipMemcpyDeviceToHost));
 
     // Warmup (not part of the ROI)
     hipLaunchKernelGGL(read_kernel, dim3(blocks), dim3(THREADS), 0, 0, d_buf, quarter, iters, d_out);
@@ -213,7 +222,7 @@ int main(int argc, char** argv) {
     std::vector<unsigned> h_out(THREADS);
     HIP_CHECK(hipMemcpy(h_out.data(), d_out, THREADS * sizeof(unsigned), hipMemcpyDeviceToHost));
     bool ok = true;
-    for (unsigned t = 0; t < (unsigned)THREADS && ok; ++t) ok = (h_out[t] == reference(t, quarter, iters));
+    for (unsigned t = 0; t < (unsigned)THREADS && ok; ++t) ok = (h_out[t] == reference(h_buf, t, quarter, iters));
     if (!ok) fprintf(stderr, "read: verification failed\n");
 
     // ---- results; GB = 10^9 byte. Bytes = bytes loaded by the threads ----
@@ -230,10 +239,10 @@ int main(int argc, char** argv) {
            "\"a_gflop\": %.9g, \"a_gbyte\": %.9g, \"a_intensity\": %.9g, "
            "\"d_gflop_per_s\": %.9g, \"d_gbyte_per_s\": %.9g, "
            "\"verify_ok\": %s, "
-           "\"e_working_set_bytes\": %llu, \"e_loop_iterations\": %d, \"e_blocks\": %u, \"e_threads\": %d}\n",
+           "\"e_working_set_bytes\": %llu, \"e_loop_iterations\": %d, \"e_blocks\": %u, \"e_threads\": %d, \"e_values\": \"%s\"}\n",
            elapsed, launches, unix_s(u0), unix_s(u1), mono_ns(t0), mono_ns(t1), pci,
            a_gflop, a_gbyte, a_intensity, a_gflop / elapsed, a_gbyte / elapsed,
-           ok ? "true" : "false", ws, iters, blocks, THREADS);
+           ok ? "true" : "false", ws, iters, blocks, THREADS, value_mode_name(common.values));
     fflush(stdout);
 
     HIP_CHECK(hipFree(d_buf));

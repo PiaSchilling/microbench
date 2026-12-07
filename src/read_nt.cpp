@@ -4,12 +4,13 @@
 // component=GPU/Memory/Bandwidth
 // description=Read-only streaming kernel of the rocprof-compute roofline (HBM_bw): every thread reads its own 16-byte elements once per launch, non-temporal loads; HBM read bandwidth
 // tags=memory-bound;bandwidth;read-only
-// version=0.2.0
+// version=0.3.0
 // extra_build_flags=
 //
 // # param.<name>=<default>|<valid values>|<effect>
 // param.duration=required|> 0 (seconds)|Length of the timed loop
 // param.bytes=4294967296|>= 1048576|Data read per launch; rounded up to whole steps (blocks x 256 threads x 16 loads x 16 B); must be much larger than the Infinity Cache (256 MB)
+// param.values=default|default, zero, const, random|Buffer contents (Level 2 data-value lever): default = every byte 0xA5 (as rocprof-compute), the same as const; zero = all bits 0; random = pseudo-random words. Changes only the data, not the kernel
 // param.blocks=auto|auto or 1 ... 1048576|Number of thread blocks (256 threads each); auto = 128 per CU (as rocprof-compute), fills the GPU (Level 1). Fewer blocks leave wave slots or whole CUs idle (Level 2 parallelism sweep; 228 = one block per CU on the MI300A)
 //
 // # Expectations (profile mode). To be confirmed with a disassembly (--save-temps).
@@ -89,7 +90,8 @@ int main(int argc, char** argv) {
     double duration = 0;
     unsigned long long bytes = 4ULL * 1024 * 1024 * 1024;   // 4 GiB as in rocprof-compute
     bool check = false, have_duration = false, have_bytes = false;
-    CommonOptions common;                          // --blocks etc. (common/bench.h)
+    CommonOptions common;                          // --blocks, --values (common/bench.h)
+    common.allow_values = true;
 
     // ---- arguments (contract section 4) ----
     for (int i = 1; i < argc; ++i) {
@@ -137,14 +139,15 @@ int main(int argc, char** argv) {
     const long num_steps = (long)((want_elems + elems_per_step - 1) / elems_per_step);
     const unsigned long long total_elems = (unsigned long long)num_steps * elems_per_step;
     const size_t total_bytes = (size_t)(total_elems * ELEM_SIZE);
-    fprintf(stderr, "read_nt: device %s (%s), bytes=%zu (requested %llu), blocks=%u threads=%d steps=%ld\n",
-            prop.name, pci, total_bytes, bytes, blocks, WORKGROUP_SIZE, num_steps);
+    fprintf(stderr, "read_nt: device %s (%s), bytes=%zu (requested %llu), blocks=%u threads=%d steps=%ld values=%s\n",
+            prop.name, pci, total_bytes, bytes, blocks, WORKGROUP_SIZE, num_steps, value_mode_name(common.values));
 
     __uint128_t* d_src;
     HIP_CHECK(hipMalloc(&d_src, total_bytes));
     // Non-zero fill: the kernel only stores (to src[0]) if all loaded values are
     // zero; rocprof-compute reads uninitialized memory instead.
-    HIP_CHECK(hipMemset(d_src, 0xA5, total_bytes));
+    if (common.values == VALUES_DEFAULT) HIP_CHECK(hipMemset(d_src, 0xA5, total_bytes));   // as rocprof-compute
+    else fill_bytes(d_src, total_bytes, common.values);
     HIP_CHECK(hipDeviceSynchronize());
 
     // Warmup (not part of the ROI)
@@ -181,10 +184,10 @@ int main(int argc, char** argv) {
            "\"a_gflop\": %.9g, \"a_gbyte\": %.9g, \"a_intensity\": %.9g, "
            "\"d_gflop_per_s\": %.9g, \"d_gbyte_per_s\": %.9g, "
            "\"verify_ok\": null, "
-           "\"e_buffer_bytes\": %zu, \"e_steps\": %ld, \"e_blocks\": %u, \"e_threads\": %d}\n",
+           "\"e_buffer_bytes\": %zu, \"e_steps\": %ld, \"e_blocks\": %u, \"e_threads\": %d, \"e_values\": \"%s\"}\n",
            elapsed, launches, unix_s(u0), unix_s(u1), mono_ns(t0), mono_ns(t1), pci,
            a_gflop, a_gbyte, a_intensity, a_gflop / elapsed, a_gbyte / elapsed,
-           total_bytes, num_steps, blocks, WORKGROUP_SIZE);
+           total_bytes, num_steps, blocks, WORKGROUP_SIZE, value_mode_name(common.values));
     fflush(stdout);
 
     HIP_CHECK(hipFree(d_src));

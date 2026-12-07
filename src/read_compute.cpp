@@ -4,7 +4,7 @@
 // component=GPU/Compute/VALU
 // description=Reads like read and applies an operation ops_per_element times to every loaded value; the arithmetic intensity sweeps from memory-bound (0) to compute-bound (large), on the memory level the buffer fits in (L1, L2, LLC, HBM)
 // tags=mixed;valu;bandwidth;intensity;sfu
-// version=0.1.0
+// version=0.2.0
 // precisions=fp64,fp32
 // extra_build_flags=
 //
@@ -15,6 +15,7 @@
 // param.precision=fp64|see precisions|Data type of the values and the computation
 // param.working_set_bytes=16384|power of two, >= 16384, <= 4294967296|Size of the shared buffer; selects the memory level (L1 32 KiB per CU, L2 4 MiB per XCD, LLC 256 MiB; HBM: 4 GiB as in read_nt, much larger than the LLC)
 // param.iterations=1000|>= 1|Loop iterations per thread and launch (4 reads of 16 B each); with ops_per_element it sets the launch length
+// param.values=default|default, zero, const, random|Buffer contents (Level 2 data-value lever): default = 0.5 ... 1.5 by index; zero / const = all values 0 / 1, and for --op fma a = 1, b = 0 so the chains keep their values (no bit changes); random = pseudo-random values in [0.5, 1.5). Changes only data and kernel arguments, not the kernel
 // param.blocks=auto|auto or 1 ... 1048576|Number of thread blocks (256 threads each); auto = 128 per CU, fills the GPU. Fewer blocks leave wave slots or whole CUs idle (228 = one block per CU on the MI300A)
 //
 // # Expectations (profile mode). To be confirmed with a disassembly (--save-temps).
@@ -196,7 +197,8 @@ static T host_special(T y, T a) {
 }
 
 template <typename T, int OP>
-static T reference(unsigned t, unsigned quarter, int iters, long nops, T a, T b, T ai, T bi, T d) {
+static T reference(unsigned t, unsigned quarter, int iters, long nops, T a, T b, T ai, T bi, T d,
+                   ValueMode vm) {
     constexpr int P = PACK_BYTES / sizeof(T);
     const unsigned mask = quarter * PACK_BYTES - 1;
     const unsigned off = (block_start(0) + t * PACK_BYTES + (unsigned)(iters - 1) * STEP_BYTES) & mask;
@@ -204,7 +206,8 @@ static T reference(unsigned t, unsigned quarter, int iters, long nops, T a, T b,
     T sum = 0;
     for (int s = 0; s < SLICES; ++s) {
         for (int j = 0; j < P; ++j) {
-            T x = value<T>((pack + s * quarter) * P + j);
+            const size_t i = (size_t)(pack + s * quarter) * P + j;
+            T x = vm == VALUES_DEFAULT ? value<T>((unsigned)i) : number_value<T>(i, vm);
             if constexpr (OP == OP_FMA) {
                 for (long k = 0; k + 1 < nops; k += 2) { x = std::fma(x, a, b); x = std::fma(x, ai, bi); }
                 if (nops & 1) x = std::fma(x, a, b);
@@ -238,7 +241,9 @@ template <typename T, int OP>
 static int run(const Args& g) {
     constexpr int P = PACK_BYTES / sizeof(T);
     constexpr int V = SLICES * P;
-    const T a = (T)1.3, b = (T)0.7, ai = (T)1 / a, bi = -b / a;
+    // --values zero / const: a = 1, b = 0, so fma chains keep their values (as in fma)
+    const bool still = g.common.values == VALUES_ZERO || g.common.values == VALUES_CONST;
+    const T a = still ? (T)1 : (T)1.3, b = still ? (T)0 : (T)0.7, ai = (T)1 / a, bi = -b / a;
     const T d = (T)(1.0 / 1048576.0);                // 2^-20
     const T magic = (T)-12345.678;                   // sums are never negative
     const char* op_type = OP == OP_FMA ? "flop" : "op";
@@ -257,18 +262,22 @@ static int run(const Args& g) {
     const double bytes_per_launch = (double)blocks * THREADS * g.iters * SLICES * PACK_BYTES;
     const double values_per_launch = bytes_per_launch / sizeof(T);
     fprintf(stderr, "read_compute: device %s (%s), op=%s ops_per_element=%ld precision=%s buffer=%llu B "
-            "blocks=%u threads=%d iterations=%d, %.3f GB per launch\n",
+            "blocks=%u threads=%d iterations=%d values=%s, %.3f GB per launch\n",
             prop.name, pci, g.op_name, g.nops, g.precision, g.ws, blocks, THREADS, g.iters,
-            bytes_per_launch / 1e9);
+            value_mode_name(g.common.values), bytes_per_launch / 1e9);
 
     Pack<T>* d_buf;
     T* d_out;
     HIP_CHECK(hipMalloc(&d_buf, g.ws));
     HIP_CHECK(hipMalloc(&d_out, (THREADS + 1) * sizeof(T)));
     HIP_CHECK(hipMemset(d_out, 0, (THREADS + 1) * sizeof(T)));
-    hipLaunchKernelGGL(fill_kernel<T>, dim3(blocks), dim3(THREADS), 0, 0, (T*)d_buf, nvals);
-    HIP_CHECK(hipGetLastError());
-    HIP_CHECK(hipDeviceSynchronize());
+    if (g.common.values == VALUES_DEFAULT) {
+        hipLaunchKernelGGL(fill_kernel<T>, dim3(blocks), dim3(THREADS), 0, 0, (T*)d_buf, nvals);
+        HIP_CHECK(hipGetLastError());
+        HIP_CHECK(hipDeviceSynchronize());
+    } else {
+        fill_numbers<T>((T*)d_buf, nvals, g.common.values);
+    }
 
     // Warmup (not part of the ROI)
     hipLaunchKernelGGL((read_compute<T, OP>), dim3(blocks), dim3(THREADS), 0, 0,
@@ -303,7 +312,8 @@ static int run(const Args& g) {
         const double tol = sizeof(T) == 8 ? 1e-9 : 1e-4;
         bool ok = true;
         for (unsigned t = 0; t < (unsigned)THREADS && ok; ++t) {
-            const double ref = (double)reference<T, OP>(t, quarter, g.iters, g.nops, a, b, ai, bi, d);
+            const double ref = (double)reference<T, OP>(t, quarter, g.iters, g.nops, a, b, ai, bi, d,
+                                                                g.common.values);
             const double got = (double)h_out[t];
             ok = std::isfinite(got) && std::fabs(got - ref) <= tol * std::fabs(ref);
             if (!ok) fprintf(stderr, "read_compute: verification failed (thread %u: %.17g, expected %.17g)\n",
@@ -328,11 +338,11 @@ static int run(const Args& g) {
            "\"verify_ok\": %s, "
            "\"precision\": \"%s\", \"op_type\": \"%s\", \"op\": \"%s\", "
            "\"e_ops_per_element\": %ld, \"e_working_set_bytes\": %llu, \"e_loop_iterations\": %d, "
-           "\"e_blocks\": %u, \"e_threads\": %d}\n",
+           "\"e_blocks\": %u, \"e_threads\": %d, \"e_values\": \"%s\"}\n",
            elapsed, launches, unix_s(u0), unix_s(u1), mono_ns(t0), mono_ns(t1), pci,
            a_gflop, a_gbyte, a_intensity, a_gflop / elapsed, a_gbyte / elapsed,
            verify, g.precision, op_type, g.op_name,
-           g.nops, g.ws, g.iters, blocks, THREADS);
+           g.nops, g.ws, g.iters, blocks, THREADS, value_mode_name(g.common.values));
     fflush(stdout);
 
     HIP_CHECK(hipFree(d_buf));
@@ -355,6 +365,7 @@ static int run_op(const Args& g) {
 int main(int argc, char** argv) {
     static const char* const OP_NAMES[] = {"fma", "div", "sqrt", "exp", "sin", "log"};
     Args g = {0, OP_FMA, "fma", 0, "fp64", 16384, 1000, CommonOptions()};
+    g.common.allow_values = true;                    // --values (common/bench.h)
     unsigned long long iters_arg = 1000;
     bool check = false, have_duration = false, have_op = false, have_ops = false,
          have_prec = false, have_ws = false, have_iters = false;
