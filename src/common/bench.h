@@ -98,6 +98,15 @@ static inline void pci_bus_id(const hipDeviceProp_t& prop, char* buf, size_t n) 
 //
 //   --blocks auto|N   number of thread blocks; auto = the benchmark's own grid
 //                     (fills the GPU), N = 1 ... 1048576
+//   --block_size auto|N
+//                     threads per block (1 ... 1024); auto = the benchmark's own
+//                     (256). The total number of threads stays that of the Level 1
+//                     grid: the block count is scaled (blocks = level1 blocks x 256 /
+//                     N, rounded up), so only the grouping changes. Sizes that are
+//                     not a multiple of 64 leave lanes of the last wavefront of each
+//                     block idle. Only accepted by benchmarks that set
+//                     CommonOptions::allow_block_size (kernels that use blockDim,
+//                     not a fixed block size).
 //   --values default|zero|const|random
 //                     input data values (bit toggle rate of the data);
 //                     default = the benchmark's own values (unchanged Level 1
@@ -122,6 +131,9 @@ static inline const char* value_mode_name(ValueMode m) {
 struct CommonOptions {
     unsigned long long blocks = 0;   // 0 = auto
     bool have_blocks = false;
+    unsigned block_size = 0;         // 0 = auto (the benchmark's own block size)
+    bool have_block_size = false;
+    bool allow_block_size = false;   // set by the benchmark if it supports --block_size
     bool allow_values = false;       // set by the benchmark if it supports --values
     ValueMode values = VALUES_DEFAULT;
     bool have_values = false;
@@ -151,6 +163,19 @@ static inline int common_option(const char* bench, const char* key, const char* 
         }
         return 1;
     }
+    if (o->allow_block_size && !strcmp(key, "--block_size")) {
+        if (o->have_block_size) { fprintf(stderr, "%s: --block_size given twice\n", bench); return -1; }
+        o->have_block_size = true;
+        unsigned long long v;
+        if (!strcmp(val, "auto")) o->block_size = 0;
+        else if (parse_ull(val, &v) && v >= 1 && v <= 1024) o->block_size = (unsigned)v;
+        else {
+            fprintf(stderr, "%s: --block_size must be auto or an integer between 1 and 1024 (got '%s')\n",
+                    bench, val);
+            return -1;
+        }
+        return 1;
+    }
     if (o->allow_values && !strcmp(key, "--values")) {
         if (o->have_values) { fprintf(stderr, "%s: --values given twice\n", bench); return -1; }
         o->have_values = true;
@@ -168,10 +193,20 @@ static inline int common_option(const char* bench, const char* key, const char* 
     return 0;
 }
 
-// Number of blocks to launch: the value of --blocks, or the benchmark's own
-// grid (level1_blocks) for auto.
-static inline unsigned grid_blocks(const CommonOptions& o, unsigned level1_blocks) {
-    return o.blocks ? (unsigned)o.blocks : level1_blocks;
+// Threads per block: the value of --block_size, or the benchmark's own (level1_threads).
+static inline unsigned block_threads(const CommonOptions& o, unsigned level1_threads = 256) {
+    return o.block_size ? o.block_size : level1_threads;
+}
+
+// Number of blocks to launch: the value of --blocks, or the benchmark's own grid
+// (level1_blocks of level1_threads each) for auto. With --block_size the auto grid
+// keeps the total number of threads: level1_blocks x level1_threads / block size,
+// rounded up.
+static inline unsigned grid_blocks(const CommonOptions& o, unsigned level1_blocks,
+                                   unsigned level1_threads = 256) {
+    if (o.blocks) return (unsigned)o.blocks;
+    const unsigned t = block_threads(o, level1_threads);
+    return (unsigned)(((unsigned long long)level1_blocks * level1_threads + t - 1) / t);
 }
 
 // ---------------------------------------------------------------------------

@@ -65,6 +65,7 @@ only where they quote a version history; everything else uses the new names.
 | `_fma` `_div` … | operation (`--op`, read_compute) | |
 | `_random` `_strided` | access pattern (`--pattern`, gather/scatter) | |
 | `_b<N>` | `--blocks` | |
+| `_t<N>` | `--block_size` (threads per block) | |
 | `_v<mode>` | `--values` | |
 | `_k<K>` | gemm `--k` (M = N = 8192) | |
 | `_s<N>` | `--stride_bytes` (gather, scatter) | |
@@ -103,6 +104,21 @@ so fewer threads do more iterations each. The
 reported values (`a_gflop`, `a_gbyte`) are computed from the actual grid; `e_blocks` in the JSON
 output gives it. Sweep runs in `config/runs.cfg` are named after the Level 1 run with the suffix
 `_b<blocks>` (e.g. `copy_hbm_b228`) and count as Level 2.
+
+## Parallelism: `--block_size` (Level 2)
+
+`fma`, `copy` and `read_nt` accept `--block_size auto|N` (common option, `src/common/bench.h`;
+added 2026-12-08). N = threads per block (1 … 1024), `auto` = 256. The block count is scaled so the
+total number of threads stays that of the Level 1 grid (128 blocks of 256 per CU): only the grouping
+of the same work into blocks changes, one quantity as Level 2 requires. Sizes that are not a
+multiple of 64 leave lanes of the last wavefront of every block idle (96 = 1.5 wavefronts, 160 =
+2.5): the same effect as branch divergence, without branches. With `--blocks` given as well, N blocks
+of the given size are launched (two quantities at once; not used in `config/runs.cfg`).
+
+Other benchmarks keep 256: their kernels use the block size as a constant (addressing in `read` and
+`read_compute`, LDS buffers in the `shared_*` benchmarks); supporting it there means changing the
+kernel. Runs: `<Level 1 label>_t<N>` for `fma_fp64`, `copy_hbm`, `read_nt_hbm` (64, 96, 128, 160,
+512, 1024).
 
 ## Data values: `--values` (Level 2)
 

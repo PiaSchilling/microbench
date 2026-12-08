@@ -4,13 +4,14 @@
 // component=GPU/Memory/Bandwidth
 // description=Copy kernel B[e] = A[e] with 16-byte elements in a grid-stride loop, consecutive addresses per wavefront (coalesced), as the Copy kernel of STREAM (McCalpin) / BabelStream; read + write bandwidth per memory level
 // tags=memory-bound;bandwidth;read-write
-// version=0.7.0
+// version=0.8.0
 // extra_build_flags=
 //
 // # param.<name>=<default>|<valid values>|<effect>
 // param.duration=required|> 0 (seconds)|Length of the timed loop
 // param.working_set_bytes=4294967296|multiple of 32, >= 32768, <= 4294967296|Size of both arrays together (A and B, half each); selects the memory level (L2, LLC, HBM)
 // param.values=default|default, zero, const, random|Contents of the source array A (Level 2 data-value lever): default = value(e) pattern by index; zero = all bits 0; const = every byte 0xA5; random = pseudo-random words. Changes only the data, not the kernel
+// param.block_size=auto|auto or 1 ... 1024|Threads per block (Level 2 parallelism lever); auto = 256. The block count is scaled so the total number of threads stays that of the Level 1 grid; sizes that are not a multiple of 64 leave lanes idle
 // param.blocks=auto|auto or 1 ... 1048576|Number of thread blocks (256 threads each); auto = 128 per CU, fills the GPU (Level 1). Fewer blocks leave wave slots or whole CUs idle (Level 2 parallelism sweep; 228 = one block per CU on the MI300A)
 //
 // # Expectations (profile mode). To be confirmed with a disassembly (--save-temps).
@@ -79,6 +80,7 @@ int main(int argc, char** argv) {
     bool check = false, have_duration = false, have_ws = false;
     CommonOptions common;                          // --blocks, --values (common/bench.h)
     common.allow_values = true;
+    common.allow_block_size = true;
 
     // ---- arguments (contract section 4) ----
     for (int i = 1; i < argc; ++i) {
@@ -116,8 +118,9 @@ int main(int argc, char** argv) {
     HIP_CHECK(hipGetDeviceProperties(&prop, 0));
     char pci[32];
     pci_bus_id(prop, pci, sizeof pci);
-    const unsigned blocks = grid_blocks(common, BLOCKS_PER_CU * (unsigned)prop.multiProcessorCount);
-    const unsigned long long g = (unsigned long long)blocks * THREADS;
+    const unsigned threads = block_threads(common, THREADS);
+    const unsigned blocks = grid_blocks(common, BLOCKS_PER_CU * (unsigned)prop.multiProcessorCount, THREADS);
+    const unsigned long long g = (unsigned long long)blocks * threads;
     const unsigned long long n = ws / (2 * ELEM_BYTES);               // elements per array
     // Copies per launch: large working sets every element once; small ones (cache
     // levels) a whole number of rounds, about COPIES_PER_THREAD per thread.
@@ -135,7 +138,7 @@ int main(int argc, char** argv) {
     HIP_CHECK(hipMalloc(&d_b, n * ELEM_BYTES));
     const bool own_values = common.values == VALUES_DEFAULT;
     if (own_values) {
-        hipLaunchKernelGGL(fill_kernel, dim3(blocks), dim3(THREADS), 0, 0, d_a, (unsigned long)n);
+        hipLaunchKernelGGL(fill_kernel, dim3(blocks), dim3(threads), 0, 0, d_a, (unsigned long)n);
         HIP_CHECK(hipGetLastError());
     } else {
         fill_bytes(d_a, n * ELEM_BYTES, common.values);
@@ -151,7 +154,7 @@ int main(int argc, char** argv) {
     }
 
     // Warmup (not part of the ROI)
-    hipLaunchKernelGGL(copy_kernel, dim3(blocks), dim3(THREADS), 0, 0,
+    hipLaunchKernelGGL(copy_kernel, dim3(blocks), dim3(threads), 0, 0,
                        d_a, d_b, (unsigned)(n * ELEM_BYTES), (unsigned)m);
     HIP_CHECK(hipGetLastError());
     HIP_CHECK(hipDeviceSynchronize());
@@ -163,7 +166,7 @@ int main(int argc, char** argv) {
     mono_clock::time_point t1;
     double elapsed;
     do {
-        hipLaunchKernelGGL(copy_kernel, dim3(blocks), dim3(THREADS), 0, 0,
+        hipLaunchKernelGGL(copy_kernel, dim3(blocks), dim3(threads), 0, 0,
                            d_a, d_b, (unsigned)(n * ELEM_BYTES), (unsigned)m);
         HIP_CHECK(hipGetLastError());
         HIP_CHECK(hipDeviceSynchronize());
@@ -201,7 +204,7 @@ int main(int argc, char** argv) {
            "\"e_working_set_bytes\": %llu, \"e_elements\": %llu, \"e_copies\": %llu, \"e_blocks\": %u, \"e_threads\": %d, \"e_values\": \"%s\"}\n",
            elapsed, launches, unix_s(u0), unix_s(u1), mono_ns(t0), mono_ns(t1), pci,
            a_gflop, a_gbyte, a_intensity, a_gflop / elapsed, a_gbyte / elapsed,
-           ok ? "true" : "false", ws, n, m, blocks, THREADS, value_mode_name(common.values));
+           ok ? "true" : "false", ws, n, m, blocks, (int)threads, value_mode_name(common.values));
     fflush(stdout);
 
     HIP_CHECK(hipFree(d_a));
