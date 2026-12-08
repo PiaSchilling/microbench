@@ -117,8 +117,38 @@ of the given size are launched (two quantities at once; not used in `config/runs
 
 Other benchmarks keep 256: their kernels use the block size as a constant (addressing in `read` and
 `read_compute`, LDS buffers in the `shared_*` benchmarks); supporting it there means changing the
-kernel. Runs: `<Level 1 label>_t<N>` for `fma_fp64`, `copy_hbm`, `read_nt_hbm` (64, 96, 128, 160,
-512, 1024).
+kernel. Runs: `<Level 1 label>_t<N>` for `fma_fp64`, `copy_hbm`, `read_nt_hbm` (1, 16, 32, 64, 96,
+128, 160, 512, 1024).
+
+Results (2026-12-08, one repetition each; GPU401):
+
+| Run | Result | Power | Clock | VALU axis | VALU lanes |
+|---|---|---|---|---|---|
+| `fma_fp64_t1` | 0.94 TFLOP/s | 370 W | 2073 MHz | 99.7 % | 1.6 % |
+| `fma_fp64_t16` | 14.6 TFLOP/s | 650 W | 2015 MHz | 99.0 % | 25.0 % |
+| `fma_fp64_t32` | 26.8 TFLOP/s | 751 W | 1860 MHz | 98.6 % | 50.0 % |
+| `fma_fp64_t96` | 36.3 TFLOP/s | 751 W | 1691 MHz | 98.0 % | 75.0 % |
+| `fma_fp64_t128` (= 64, 512, 1024) | 45.2 TFLOP/s | 753 W | 1582 MHz | 97.7 % | 100.0 % |
+| `fma_fp64_t160` | 39.2 TFLOP/s | | 1649 MHz | | |
+| `copy_hbm_t1` | 0.28 TB/s | 503 W | 2073 MHz | | |
+| `copy_hbm_t16` | 3.42 TB/s | 755 W | 2048 MHz | | |
+| `copy_hbm_t32` | 3.51 TB/s | 734 W | 2074 MHz | | |
+| `copy_hbm_t64` | 3.46 TB/s | 711 W | 2077 MHz | | |
+| `read_nt_hbm_t1` | 0.33 TB/s | 638 W | 2071 MHz | | |
+| `read_nt_hbm_t16` | 3.80 TB/s | 759 W | 1986 MHz (power-limited) | | |
+| `read_nt_hbm_t32` | 4.12 TB/s | 759 W | 2025 MHz | | |
+| `read_nt_hbm_t64` | 4.11 TB/s | 745 W | 2071 MHz | | |
+
+- **fma:** FLOP/s = Level 1 value × share of active lanes × clock / 1582 MHz, within 1–2 %. At the
+  power limit (t32, t96, t160) the idle lanes save power that the firmware turns into clock. The VALU
+  axis stays at 98–100 % in every case: it counts issued wavefront instructions, not active lanes.
+  The extra metric `VALU lanes` (`SQ_THREAD_CYCLES_VALU / (SQ_ACTIVE_INST_VALU * 64)`, see
+  `analysis/kiviat.py`) shows the share exactly.
+- **copy, read_nt:** multiples of 64 and 96/160 make no difference. With smaller blocks the full
+  bandwidth is reached from 16 threads per block (`copy`) or 32 (`read_nt`); with 1 thread it falls
+  to about 8 %. Energy per byte at t1 is 9× (`copy`) and 11× (`read_nt`) that of t64. At the same
+  bandwidth, smaller blocks need more power (`copy` t16 755 W vs. t64 711 W), probably because
+  every wavefront issues its instructions for fewer lanes.
 
 ## Data values: `--values` (Level 2)
 
