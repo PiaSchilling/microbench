@@ -4,7 +4,7 @@
 // component=GPU/Memory/Bandwidth
 // description=Speckle reducing anisotropic diffusion on a 2D image (Berkeley dwarf Structured Grids, application as in OpenDwarfs/Rodinia): two stencil kernels per step with a data-dependent, nonlinear diffusion coefficient
 // tags=srad;dwarf;structured-grid;stencil;memory-bound
-// version=0.1.0
+// version=0.2.0
 // precisions=fp32,fp64
 // extra_build_flags=
 //
@@ -39,12 +39,14 @@
 // Neighbours outside the image are clamped to the edge (difference 0). Blocks of
 // 16 x 16 pixels as in the original; one thread per pixel, no LDS.
 //
-// Input: pseudo-random image in [0.5, 1.5) (OpenDwarfs: rand() in [0, 1]; shifted so
-// that no pixel is 0, which the coefficient divides by). --values is not offered:
-// zero or constant images make the region variance 0 and the coefficient undefined.
-// The image smooths over the steps, so the data (and the coefficient) change during
-// a run; c, the weights in eq. 61, stays in [0, 1], so pixel values stay inside the
-// initial range.
+// Input: J = exp(u) with u pseudo-random in [0, 1), as in OpenDwarfs (there u =
+// rand() / RAND_MAX with srand(7); here the suite's fixed-seed hash, so the image is
+// the same on every system). --values is not offered: zero or constant images make
+// the region variance 0 and the coefficient undefined. The image smooths over the
+// steps, so the data (and the coefficient) change during a run; c, the weights in
+// eq. 61, stays in [0, 1], so pixel values stay inside the initial range [1, e].
+// Validation against the OpenDwarfs original: tools/srad_compare.cpp (same input,
+// same steps, image compared pixel by pixel; docs/benchmarks.md#srad).
 // Source: from scratch by Claude (Opus 5.5).
 // Interface: docs/benchmark_contract.md, guide: docs/adding_a_benchmark.md
 
@@ -168,9 +170,24 @@ static void step(const Image<T>& im, T lambda) {
                        im.rows, im.cols, lambda);
 }
 
-// Input image: pseudo-random in [0.5, 1.5) (bench.h, fixed seed)
+// Input image: J = exp(u), u pseudo-random in [0, 1) (fixed-seed hash of bench.h)
 template <typename T>
-static void fill_image(const Image<T>& im) { fill_numbers<T>(im.J, (size_t)im.rows * im.cols, VALUES_RANDOM); }
+__host__ __device__ inline T input_value(size_t i) {
+    return (T)exp(number_value<double>(i, VALUES_RANDOM) - 0.5);
+}
+
+template <typename T>
+__global__ void fill_image_kernel(T* J, size_t n) {
+    const size_t g = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += g) J[i] = input_value<T>(i);
+}
+
+template <typename T>
+static void fill_image(const Image<T>& im) {
+    hipLaunchKernelGGL(fill_image_kernel<T>, dim3(4096), dim3(256), 0, 0, im.J, (size_t)im.rows * im.cols);
+    HIP_CHECK(hipGetLastError());
+    HIP_CHECK(hipDeviceSynchronize());
+}
 
 // ---------------------------------------------------------------------------
 // Host reference (same formulas, same order) for the small verification run
@@ -222,7 +239,7 @@ static bool verify_small(T lambda) {
     const int rows = VERIFY_ROWS, cols = VERIFY_COLS;
     const size_t npx = (size_t)rows * cols;
     std::vector<T> ref(npx);
-    for (size_t i = 0; i < npx; ++i) ref[i] = number_value<T>(i, VALUES_RANDOM);
+    for (size_t i = 0; i < npx; ++i) ref[i] = input_value<T>(i);
     Image<T> im = alloc_image<T>(rows, cols);
     fill_image(im);
     for (int s = 0; s < VERIFY_STEPS; ++s) {
@@ -289,15 +306,15 @@ static int run(double duration, int rows, int cols, T lambda, const char* precis
     // ---- verification (after the ROI) ----
     // 1. small image against the host reference
     bool ok = verify_small<T>(lambda);
-    // 2. large image: every pixel finite and inside the initial range [0.5, 1.5]
+    // 2. large image: every pixel finite and inside the initial range [1, e]
     {
         std::vector<T> h(npx);
         HIP_CHECK(hipMemcpy(h.data(), im.J, npx * sizeof(T), hipMemcpyDeviceToHost));
         const double tol = sizeof(T) == 8 ? 1e-12 : 1e-5;
         for (size_t i = 0; i < npx && ok; ++i) {
             const double v = (double)h[i];
-            if (!(std::isfinite(v) && v >= 0.5 - tol && v <= 1.5 + tol)) {
-                fprintf(stderr, "srad: verification (large image) failed at %zu: %.9g outside [0.5, 1.5]\n", i, v);
+            if (!(std::isfinite(v) && v >= 1.0 - tol && v <= std::exp(1.0) + tol)) {
+                fprintf(stderr, "srad: verification (large image) failed at %zu: %.9g outside [1, e]\n", i, v);
                 ok = false;
             }
         }
@@ -339,8 +356,10 @@ static int run(double duration, int rows, int cols, T lambda, const char* precis
 
 // ---------------------------------------------------------------------------
 // Arguments (contract section 4): --key value pairs, --check
+// (tools/srad_compare.cpp includes this file with SRAD_NO_MAIN to reuse the kernels)
 // ---------------------------------------------------------------------------
 
+#ifndef SRAD_NO_MAIN
 int main(int argc, char** argv) {
     double duration = 0, lambda = 0.5;
     unsigned long long rows = 8192, cols = 8192;
@@ -388,3 +407,4 @@ int main(int argc, char** argv) {
     if (!strcmp(precision, "fp64")) return run<double>(duration, (int)rows, (int)cols, lambda, "fp64");
     return run<float>(duration, (int)rows, (int)cols, (float)lambda, "fp32");
 }
+#endif  // SRAD_NO_MAIN

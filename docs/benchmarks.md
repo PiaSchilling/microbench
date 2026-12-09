@@ -23,6 +23,7 @@ benchmarks is described in `docs/benchmark_contract.md`.
 | [scatter](#scatter) | 2 | L2, LLC, HBM | irregular writes (strided or random order) |
 | [shared_strided](#shared_strided) | 2 | LDS | LDS bank conflicts (`--stride_words`) |
 | [gemm](#gemm) | 3 | VALU, LDS, memory | dense linear algebra; load shifted between memory and compute via K |
+| [srad](#srad) | 3 | L1, L2, LLC, HBM, VALU | structured grids: speckle reducing anisotropic diffusion (application as in OpenDwarfs) |
 | [reuse](#reuse) | ref | L1, L2, LLC | reference only: rocprof-compute cache kernel, for comparison with read |
 | [shared_read_rocprof](#shared_read_rocprof) | ref | LDS | reference only: rocprof-compute LDS kernel, for comparison with shared_read |
 | [shared_read_rocprof_prefill](#shared_read_rocprof_prefill) | test | LDS | test only: LDS_bw after filling the LDS with a pattern |
@@ -971,4 +972,84 @@ time steps (diffusion), so the data values, and probably the power, change durin
   do not matter).
 - Prediction before the measurement: useful bandwidth close to `copy` (3.2–3.5 TB/s). Wrong: the
   missing neighbour reuse in L2 halves it in 3D.
+
+## srad
+
+Level 3, Berkeley dwarf "Structured Grids". Added 2026-12-09 (0.1.0; 0.2.0 same day: input as in
+OpenDwarfs, validation tool). The suite takes one
+application per dwarf as chosen by OpenDwarfs (Feng et al. 2012; OpenDwarfs 2025, Ropero et al.),
+which uses srad from Rodinia (Che et al. 2009) for this dwarf. Written from scratch after the
+algorithm (Yu and Acton 2002, equations 33, 58, 61); no code taken over (OpenDwarfs is OpenCL and
+LGPL; host code, timing and verification have to follow the suite contract anyway).
+
+**Kernel.** One time step = three launches:
+1. `roi_kernel` (one block): mean and variance of the region 0..127 x 0..127, q0^2 = var / mean^2.
+   OpenDwarfs copies the whole image to the host and back in every step for this.
+2. `srad1_kernel`: per pixel the differences to the 4 neighbours and the diffusion coefficient c
+   (eq. 33, 5 divisions), clamped to [0, 1]; writes dN, dS, dW, dE, c.
+3. `srad2_kernel`: divergence (eq. 58) and image update J += lambda/4 * divergence (eq. 61).
+
+Blocks of 16 x 16 pixels as in the original, one thread per pixel, no LDS; neighbours outside the
+image are clamped to the edge (as the original does at the block borders of the image). Input as
+in OpenDwarfs: J = exp(u), u pseudo-random in [0, 1), so J in [1, e] (OpenDwarfs: u = rand() /
+RAND_MAX with srand(7); the suite uses its fixed-seed hash, the same image on every system). 0.1.0
+used u in [0.5, 1.5) without exp. No `--values`: a zero or constant image makes the region
+variance 0.
+
+**Sizes.** Chosen per memory level as in Johnston & Milthorpe 2018 (Extended OpenDwarfs: problem
+sizes by cache level). 6 image-sized arrays: 24 B per pixel in fp32. `srad_fp32_hbm` 8192^2
+(1.5 GiB), `srad_fp32_llc` 2048^2 (96 MiB, fits the 256 MiB Infinity Cache), `srad_fp64_hbm`
+8192^2 (3 GiB). Region 0..127 x 0..127 and lambda 0.5 as in the OpenDwarfs inputs.
+
+**Contract values.** Per pixel and step 13 values (srad1: read 1, write 5; srad2: read 6, write 1),
+52 B in fp32: ideal neighbour reuse. 41 FLOP per pixel (a division counted as 1). AI = 0.79 (fp32),
+0.39 (fp64).
+
+**Verification (every run).** (1) A 256 x 256 image runs 10 steps on the GPU and is compared with a
+host reference (same formulas; relative tolerance 1e-4 in fp32, 1e-10 in fp64). (2) After the ROI
+every pixel of the large image must be finite and inside the initial range [1, e] (c in [0, 1]
+keeps the update a weighted mean). Both checks are written by the same author as the kernels.
+
+**Validation against OpenDwarfs (once, independent).** The suite kernels run on exactly the input
+of the OpenDwarfs original, and the images after the same number of steps are compared pixel by
+pixel. Both programs must run on the same machine (same `rand()`).
+
+    # 1. OpenDwarfs original (OpenCL, outside the suite; github.com/uva-trasgo/OpenDwarfs2025)
+    git clone https://github.com/uva-trasgo/OpenDwarfs2025.git && cd OpenDwarfs2025
+    ./autogen.sh && mkdir build && cd build
+    ../configure --with-apps=srad --with-opencl-sdk=/opt/rocm --with-opencl=/opt/rocm/lib && make
+    ./srad -t 1 -- 256 256 0 127 0 127 0.5 10 -o -B 16   # GPU; -> srad_out.txt (5 decimals)
+    # 2. suite kernels on the same input (from the suite directory)
+    hipcc -O3 -std=c++17 -ffp-contract=fast --offload-arch=gfx942 tools/srad_compare.cpp -o build/srad_compare
+    build/srad_compare 256 256 0.5 10 suite_out.txt
+    # 3. compare
+    python3 tools/compare_srad.py <path>/srad_out.txt suite_out.txt     # PASS / FAIL
+
+Expected differences: rounding of the reference output (5e-6) plus the region statistics, which
+OpenDwarfs sums in float on the host and the suite in double; in a numpy model of the original this
+gave up to 8e-5 after 10 steps and 5e-6 with double sums (tolerance of the script: 2e-4).
+Result on GPU401: to be done.
+
+**Results (2026-12-09, 0.1.0 with input in [0.5, 1.5), one repetition each, GPU401):**
+
+| Run | useful bandwidth | GFLOP/s | power | clock | VALU | L1 | L2 | beyond L2 | HBM | values per pixel over L2-fabric |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `srad_fp32_hbm` | 1.95 TB/s | 1540 | 730 W | 2062 MHz | 21.8 % | 10.1 % | 17.3 % | 65.5 % | 38.7 % | 23.2 |
+| `srad_fp32_llc` | 1.86 TB/s | 1465 | 582 W | 2062 MHz | 18.9 % | 8.8 % | 15.0 % | 60.7 % | 15.9 % | 22.6 |
+| `srad_fp64_hbm` | 2.67 TB/s | 1054 | 757 W | 1920 MHz | 15.1 % | 27.3 % | 18.7 % | 62.6 % | 49.6 % | 16.2 |
+
+(values per pixel = beyond-L2 bytes / (useful bytes / 52 or 104 B); ideal 13)
+
+- fp32 moves 1.8x the ideal traffic, fp64 only 1.25x. Presumably the 16 x 16 blocks: a wavefront
+  covers 4 rows of 16 pixels, i.e. 64 B per row in fp32 (half a 128-byte line) but a full line in
+  fp64. Not verified.
+- The L2-fabric link is not saturated (61-66 % vs. the practical maximum of 78-80 %), the VALU is
+  at 15-22 %, and fp32 runs at the full clock below the power limit: no single component limits.
+  The LLC run (data in the Infinity Cache, HBM 16 %) reaches the same useful bandwidth as the HBM
+  run, so HBM is not the limit either. Candidates (not verified): partial-line writes of the five
+  output arrays, the three dependent launches per step with a one-block reduction in between, many
+  concurrent streams (6 arrays).
+- Only fp64 is at the power limit (757 W, 1920 MHz).
+- Prediction before the measurement (Claude): 2-3 TB/s useful, VALU 20-35 %, at the power limit.
+  fp64 inside, fp32 slightly below; VALU lower; power limit only for fp64.
 
