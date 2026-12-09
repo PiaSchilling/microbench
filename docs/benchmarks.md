@@ -25,6 +25,7 @@ benchmarks is described in `docs/benchmark_contract.md`.
 | [gemm](#gemm) | 3 | VALU, LDS, memory | dense linear algebra; load shifted between memory and compute via K |
 | [srad](#srad) | 3 | L1, L2, LLC, HBM, VALU | structured grids: speckle reducing anisotropic diffusion (application as in OpenDwarfs) |
 | [spmv](#spmv) | 3 | L1, L2, LLC, HBM | sparse linear algebra: CSR matrix-vector multiply, one thread per row (application as in OpenDwarfs) |
+| [lavamd](#lavamd) | 3 | VALU, LDS | n-body: particle interactions within neighbour boxes (Rodinia lavaMD) |
 | [reuse](#reuse) | ref | L1, L2, LLC | reference only: rocprof-compute cache kernel, for comparison with read |
 | [shared_read_rocprof](#shared_read_rocprof) | ref | LDS | reference only: rocprof-compute LDS kernel, for comparison with shared_read |
 | [shared_read_rocprof_prefill](#shared_read_rocprof_prefill) | test | LDS | test only: LDS_bw after filling the LDS with a pattern |
@@ -1106,7 +1107,79 @@ same order; they may differ only in rounding, e.g. fused multiply-add on the GPU
     hipcc -O3 -std=c++17 -ffp-contract=fast --offload-arch=gfx942 tools/spmv_compare.cpp -o build/spmv_compare
     build/spmv_compare <path>/matrix_16384.txt                # PASS / FAIL
 
-Result on GPU401: to be done. (Test of the tool before: with a matrix from the original `createcsr`
-and a CPU emulation of the GPU calls all rows bitwise equal; a kernel that skips the last element
-of each row fails in every row.)
+Result on GPU401 (2026-12-09, `createcsr -n 16384 -d 5000 -R`, 1 342 264 non-zeros): PASS.
+4147 of 16 384 rows bitwise equal; largest difference 2.4e-6 (row 12258: 4.52823734 vs.
+4.52823496, about 5 units in the last place of float), mean 2.7e-7; the largest difference uses
+1.2 % of its row tolerance, no row above it. The differences are rounding: presumably the GPU fuses
+multiply and add (one rounding) and the host reference (x86 without -mfma) rounds twice; not checked in
+the disassembly. (Test of the tool before: a
+kernel that skips the last element of each row fails in every row.)
+
+**Results (2026-12-09, one repetition each, GPU401):**
+
+| Run | useful bandwidth | GFLOP/s | power | clock | VALU | VALU lanes | L1 | L2 | beyond L2 | HBM |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `spmv_fp32_hbm` | 137 GB/s | 34.2 | 504 W | 2075 MHz | 0.3 % | 97.7 % | 10.8 % | 21.1 % | 76.7 % | 3.0 % |
+| `spmv_fp32_llc` | 440 GB/s | 108.9 | 459 W | 2046 MHz | 1.1 % | 97.7 % | 33.9 % | 66.0 % | 9.6 % | 0.0 % |
+| `spmv_fp64_hbm` | 204 GB/s | 33.9 | 520 W | 2076 MHz | 0.3 % | 97.7 % | 10.7 % | 22.5 % | 77.0 % | 4.0 % |
+
+- About 25x slower than `copy` although the result is correct (validation above). The link between
+  L2 and the fabric is saturated (77 %, ~4.1 TB/s), but only 137 GB/s of it is useful: every byte
+  crosses it ~30 times. The HBM axis (3 %) matches the useful bandwidth (137 GB/s of 5.3 TB/s):
+  each byte comes from HBM once, the repeated fetches are served by the Infinity Cache.
+- Presumably the access pattern of one thread per row: the 64 lanes of a wavefront walk 64
+  different rows, every load instruction touches 64 different cache lines, and a line (32 values
+  in fp32) is evicted from L2 before the lane needs its next value, so it is fetched again up to
+  32 times. Known weakness of this "scalar CSR" kernel on GPUs (Bell and Garland 2009 propose a
+  kernel with one wavefront per row instead). Not verified with counters per cache level.
+- `VALU lanes` 97.7 %: lanes whose row is shorter finish the loop early and idle (rows differ by
+  about 1 % in length).
+- Prediction before the measurement (Claude): 0.5-1.5 TB/s useful. Wrong by a factor 4-10: the
+  repeated fetches were not foreseen.
+
+## lavamd
+
+Level 3, Berkeley dwarf "N-Body". Added 2026-12-09 (0.1.0). OpenDwarfs' N-Body application (gem)
+needs molecule input files; the suite generates all inputs itself, so this dwarf follows Rodinia
+(Che et al. 2009): lavaMD (Szafaryn et al., derived from the molecular dynamics code ddcMD). Rule:
+application as in OpenDwarfs, where that is not runnable without external files: Rodinia (from
+which OpenDwarfs took most of its applications). Written from scratch after the algorithm of the
+Rodinia CUDA version.
+
+**Kernel.** The space is divided into boxes1d^3 boxes of 100 particles. Every particle interacts
+with all particles of its own box and of its (up to 26) neighbour boxes; per pair:
+r2 = v_i + v_j - (x_i x_j + y_i y_j + z_i z_j), vij = exp(-2 alpha^2 r2), contributions q_j vij
+to the potential and q_j 2 vij (pos_i - pos_j) to the force (alpha = 0.5). As in Rodinia: one block
+of 128 threads per home box (100 threads with a particle, 28 idle), the home box and each neighbour
+box staged in LDS. Deviation: the sums stay in registers and are written once (Rodinia adds into
+the result in global memory and runs the kernel once from 0: same result), so repeated launches
+compute the same thing.
+
+**Input.** v, x, y, z and charge of every particle in {0.1, 0.2, ..., 1.0} as in Rodinia (there
+`rand() % 10 + 1` with `srand(time)`, i.e. a different input in every run; here the suite's
+fixed-seed hash). fp64 as in Rodinia; fp32 added.
+
+**Size.** boxes1d 30 (2.7 M particles, 7.3 G pair interactions per launch); Rodinia's run script
+uses 10. The data (194 MiB in fp64) fit the Infinity Cache; the kernel is compute-bound, so the
+size mainly sets the launch length.
+
+**Contract values.** FLOP per pair interaction: 24 (exp counted as 1). Bytes per launch: every
+particle read once and its result written once (ideal reuse of the neighbour boxes). AI ~ 1000.
+
+**Verification (every run).** 64 boxes spread over the space (corners, edges, interior) against a
+host reference in double. Tolerance per particle and component: twice the summation error bound
+(Higham, sec. 4.2) plus 12 units in the last place per term for exp() and the products.
+
+**Validation against Rodinia (once, independent).** `tools/lavamd_compare.cpp` contains Rodinia's
+serial/OpenMP reference (`kernel_cpu` of `openmp/lavaMD`, the box construction of `main.c` and the
+structs of `main.h`; code lines unchanged, BSD-style Rodinia licence, notice kept; source: Rodinia
+3.1 via github.com/yuhc/gpu-rodinia, commit 9c10d3e). It runs Rodinia's reference and the suite
+kernel (fp64) on the same input and compares all four results of every particle. Tolerance fixed
+before the comparison: as in the verification above. No external files needed.
+
+    hipcc -O3 -std=c++17 -ffp-contract=fast --offload-arch=gfx942 -fopenmp tools/lavamd_compare.cpp -o build/lavamd_compare
+    build/lavamd_compare 10                                   # PASS / FAIL
+
+Result on GPU401: to be done. (Test of the tool before, CPU emulation of the GPU calls: all results
+bitwise equal; a kernel with factor 2.001 instead of 2 in the force fails in every force result.)
 
