@@ -24,6 +24,7 @@ benchmarks is described in `docs/benchmark_contract.md`.
 | [shared_strided](#shared_strided) | 2 | LDS | LDS bank conflicts (`--stride_words`) |
 | [gemm](#gemm) | 3 | VALU, LDS, memory | dense linear algebra; load shifted between memory and compute via K |
 | [srad](#srad) | 3 | L1, L2, LLC, HBM, VALU | structured grids: speckle reducing anisotropic diffusion (application as in OpenDwarfs) |
+| [spmv](#spmv) | 3 | L1, L2, LLC, HBM | sparse linear algebra: CSR matrix-vector multiply, one thread per row (application as in OpenDwarfs) |
 | [reuse](#reuse) | ref | L1, L2, LLC | reference only: rocprof-compute cache kernel, for comparison with read |
 | [shared_read_rocprof](#shared_read_rocprof) | ref | LDS | reference only: rocprof-compute LDS kernel, for comparison with shared_read |
 | [shared_read_rocprof_prefill](#shared_read_rocprof_prefill) | test | LDS | test only: LDS_bw after filling the LDS with a pattern |
@@ -1028,7 +1029,11 @@ pixel. Both programs must run on the same machine (same `rand()`).
 Expected differences: rounding of the reference output (5e-6) plus the region statistics, which
 OpenDwarfs sums in float on the host and the suite in double; in a numpy model of the original this
 gave up to 8e-5 after 10 steps and 5e-6 with double sums (tolerance of the script: 2e-4).
-Result on GPU401: to be done.
+Result on GPU401 (2026-12-09, 256 x 256, 10 steps, lambda 0.5): PASS. 65 536 pixels, values
+1.17498 ... 2.35419; largest difference 8.2e-5 (row 80, col 151: 1.934130 vs. 1.934048), mean
+8.5e-6, no pixel above 2e-4. Largest difference and its position are the same as in the numpy
+model of the original with float sums, i.e. the deviation comes from the float summation of the
+region statistics in the original.
 
 **Results (2026-12-09, 0.1.0 with input in [0.5, 1.5), one repetition each, GPU401):**
 
@@ -1052,4 +1057,56 @@ Result on GPU401: to be done.
 - Only fp64 is at the power limit (757 W, 1920 MHz).
 - Prediction before the measurement (Claude): 2-3 TB/s useful, VALU 20-35 %, at the power limit.
   fp64 inside, fp32 slightly below; VALU lower; power limit only for fp64.
+
+## spmv
+
+Level 3, Berkeley dwarf "Sparse Linear Algebra". Added 2026-12-09 (0.1.0). Application as chosen
+by OpenDwarfs ("csr", originally by Bell and Garland, NVIDIA; Apache License 2.0). Written from
+scratch after the algorithm of the OpenDwarfs kernel.
+
+**Kernel.** out = y + A x with A in CSR format (row pointers Ap, column indices Aj, values Ax).
+One thread per row, 256 threads per block: the thread starts from y[row] and adds the products of
+its row in order. The reads of x are indirect (gather through Aj). Deviation from the original:
+the original writes the sum back into y, the suite into a separate out, so that repeated launches
+compute the same thing (same traffic).
+
+**Matrix.** Generated like OpenDwarfs `createcsr` (`rand_csr`): non-zeros per row normally
+distributed (mean N x density, standard deviation stddev x mean, clamped to 0 ... 2 x mean),
+distinct uniformly random columns sorted per row, values uniform in (-1, 1) without 0; x and y
+uniform in [0, 1). Random numbers from the suite's fixed-seed hash instead of `rand()` (same matrix
+on every system, generated in parallel). Density 0.5 % and stddev 0.01 as in the OpenDwarfs inputs
+(Johnston & Milthorpe 2018: `createcsr -n N -d 5000`). The benchmark prints the matrix statistics
+(non-zeros, mean and standard deviation per row) to compare with `createcsr`.
+
+**Sizes** per memory level (as srad): `spmv_fp32_hbm` N = 163840 (134 M non-zeros, 1.07 GiB, about
+4x the Infinity Cache), `spmv_fp32_llc` N = 40960 (8.4 M, 64 MiB), `spmv_fp64_hbm` N = 163840
+(1.6 GiB).
+
+**Contract values.** Bytes per launch: Ap, Aj, Ax once, x once (ideal reuse of the gathered
+elements), y read, out written. FLOP: 2 per non-zero. AI ~ 0.25 (fp32), ~ 0.17 (fp64).
+
+**Verification (every run).** Every row against a host reference in double precision. Tolerance per
+row = the error bound of recursive summation (Higham, *Accuracy and Stability of Numerical
+Algorithms*, 2nd ed., sec. 4.2): 2 gamma_n sum |terms|, gamma_n = n u / (1 - n u), u = unit
+roundoff, n = terms in the row.
+
+**Validation against OpenDwarfs (once, independent).** `tools/spmv_compare.cpp` reads a matrix file
+written by the original `createcsr`, builds x and y exactly as the original `csr` program does
+(`rand()` without `srand`), runs the suite kernel on the GPU and the original serial reference
+`spmv_csr_cpu` (copied unchanged from OpenDwarfs `csr.c`) on the host, and compares row by row.
+Tolerance fixed before the comparison: the same summation bound as above (both sum in float in the
+same order; they may differ only in rounding, e.g. fused multiply-add on the GPU).
+
+    # 1. OpenDwarfs createcsr (only the matrix generator is needed; no OpenCL)
+    git clone https://github.com/uva-trasgo/OpenDwarfs2025.git && cd OpenDwarfs2025
+    ./autogen.sh && mkdir build && cd build
+    ../configure --with-apps=csr --with-opencl-sdk=/opt/rocm --with-opencl=/opt/rocm/lib && make
+    ./createcsr -n 16384 -d 5000 -R -f matrix_16384.txt      # -R: fixed seed
+    # 2. suite kernel vs. original reference (from the suite directory)
+    hipcc -O3 -std=c++17 -ffp-contract=fast --offload-arch=gfx942 tools/spmv_compare.cpp -o build/spmv_compare
+    build/spmv_compare <path>/matrix_16384.txt                # PASS / FAIL
+
+Result on GPU401: to be done. (Test of the tool before: with a matrix from the original `createcsr`
+and a CPU emulation of the GPU calls all rows bitwise equal; a kernel that skips the last element
+of each row fails in every row.)
 
