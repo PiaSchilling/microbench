@@ -26,6 +26,7 @@ benchmarks is described in `docs/benchmark_contract.md`.
 | [reuse](#reuse) | ref | L1, L2, LLC | reference only: rocprof-compute cache kernel, for comparison with read |
 | [shared_read_rocprof](#shared_read_rocprof) | ref | LDS | reference only: rocprof-compute LDS kernel, for comparison with shared_read |
 | [shared_read_rocprof_prefill](#shared_read_rocprof_prefill) | test | LDS | test only: LDS_bw after filling the LDS with a pattern |
+| [stencil](#stencil) | experiment | L1, L2, LLC, HBM | Jacobi stencil (structured grids), replaced in the suite by srad |
 
 Level 2 parameters on Level 1 benchmarks: `--blocks` (parallelism) and `--values` (data values),
 see the two sections below. Reference and test kernels are in `src/experimental/` (run config
@@ -917,3 +918,57 @@ via L2 or Infinity Cache.
 whole row of A and column of B; reuse depends only on the caches. Traffic model `minimal`: A, B
 and C exactly once. This is a lower bound for the real traffic (upper bound for the AI); the
 actual traffic is orders of magnitude higher.
+
+## stencil
+
+Level 3, Berkeley dwarf "Structured Grids" (Asanović et al. 2006). Added 2026-12-08 (0.1.0).
+Moved to `src/experimental/` on 2026-12-09 (runs in `config/runs_experimental.cfg`, label suffixes
+`_2d`/`_3d` = `--dims`): the suite takes one application per dwarf as chosen by OpenDwarfs, which
+uses srad for structured grids.
+
+**Kernel.** Jacobi sweeps as in a simple explicit heat equation solver: every time step reads the
+old grid and writes the new one, then the two grids swap roles (one launch per time step).
+
+    3D: new = 1/4 * old[x,y,z] + 1/8 * (sum of the 6 neighbours)
+    2D: new = 1/2 * old[x,y]   + 1/8 * (sum of the 4 neighbours)
+
+The weights add up to 1, so every new value is a weighted mean and the values stay in their
+initial range. Boundary points are fixed and never written. One thread per interior point, blocks
+of 64 x 4 points (one wavefront per row in x), no LDS tiling: written like a straightforward GPU
+port; how much neighbour reuse the caches catch is part of the measurement. Default grids: 512^3
+(3D) and 8192^2 (2D), two grids of 1 GiB / 512 MiB in fp64, above the Infinity Cache.
+
+**Contract values.** `a_gbyte` = each interior point read once and written once per step (16 B in
+fp64): ideal neighbour reuse, a lower bound for the real traffic. `a_gflop` = 8 (3D) or 6 (2D) per
+point ((2 * dims - 1) additions, 1 multiply, 1 fma). AI = 0.5 (3D fp64), 0.375 (2D fp64), 1.0
+(3D fp32).
+
+**Verification.** (1) A small grid (64^3 / 512^2) runs 20 steps on the GPU and is compared point
+by point with a host reference that uses the same operations in the same order. (2) After the ROI
+every value of the large grid must be finite and inside the initial range.
+
+**Data values.** `--values` sets the initial grid (default = random). The grid smooths over the
+time steps (diffusion), so the data values, and probably the power, change during a run.
+
+**Results (2026-12-08, one repetition each, GPU401):**
+
+| Run | useful bandwidth | GFLOP/s | power | clock | VALU | L1 | L2 | beyond L2 | HBM |
+|---|---|---|---|---|---|---|---|---|---|
+| `stencil_fp64_3d` | 1.73 TB/s | 864 | 757 W | 1881 MHz | 11.3 % | 50.8 % | 22.5 % | 77.8 % | 36.7 % |
+| `stencil_fp64_2d` | 2.78 TB/s | 1044 | 757 W | 1616 MHz | 12.1 % | 57.5 % | 22.5 % | 76.9 % | 58.4 % |
+| `stencil_fp32_3d` | 1.48 TB/s | 1480 | 758 W | 1962 MHz | 19.0 % | 29.0 % | 21.8 % | 75.8 % | 34.6 % |
+
+- The link between L2 and the fabric is saturated in all three runs: "beyond L2" at 76–78 %, the
+  practical maximum of that axis (78–80 %, axis validation 2026-11-26). The HBM axis stays at
+  35–37 % in 3D: a large part of the traffic is served by the Infinity Cache.
+- Values per point that cross the L2–fabric link (beyond-L2 bytes / points per second; ideal 2 =
+  one read + one write, maximum 8): 4.8 (3D fp64), 2.9 (2D fp64), 2.7 (3D fp32). Presumably the
+  z neighbours (one plane = 2 MiB apart in fp64) and part of the y neighbours do not stay in the
+  4 MiB L2 per XCD and are fetched again from the Infinity Cache; in 2D a row is only 64 KiB.
+  Not verified.
+- All three runs are at the power limit although memory-bound; the clock drops to 1616–1962 MHz.
+- VALU 11–19 % (address arithmetic and the stencil sum); `VALU lanes` ≈ 100 % (boundary threads
+  do not matter).
+- Prediction before the measurement: useful bandwidth close to `copy` (3.2–3.5 TB/s). Wrong: the
+  missing neighbour reuse in L2 halves it in 3D.
+
