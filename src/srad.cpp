@@ -4,7 +4,7 @@
 // component=GPU/Memory/Bandwidth
 // description=Speckle reducing anisotropic diffusion on a 2D image (Berkeley dwarf Structured Grids, application as in OpenDwarfs/Rodinia): two stencil kernels per step with a data-dependent, nonlinear diffusion coefficient
 // tags=srad;dwarf;structured-grid;stencil;memory-bound
-// version=0.2.0
+// version=0.2.1
 // precisions=fp32,fp64
 // extra_build_flags=
 //
@@ -27,15 +27,16 @@
 // over (OpenDwarfs: OpenCL, LGPL).
 //
 // One time step = three kernels:
-//   roi_kernel    mean and variance of a fixed region of interest (rows 0..127,
-//                 cols 0..127, as in the OpenDwarfs inputs) -> q0^2 = var / mean^2.
-//                 OpenDwarfs copies the whole image to the host and back in every
-//                 step for this; here it is a one-block reduction on the GPU.
-//   srad1_kernel  per pixel: differences to the 4 neighbours (dN, dS, dW, dE) and the
-//                 diffusion coefficient c (instantaneous coefficient of variation,
-//                 eq. 33), clamped to [0, 1]
-//   srad2_kernel  per pixel: divergence of c * gradient (eq. 58), image update
-//                 J += lambda/4 * divergence (eq. 61)
+//   noise_stat_kernel  noise level of the image: mean and variance of a fixed
+//                      region of interest (rows 0..127, cols 0..127, as in the
+//                      OpenDwarfs inputs) -> q0^2 = var / mean^2. OpenDwarfs copies
+//                      the whole image to the host and back in every step for this
+//                      (no kernel there); here it is a one-block reduction on the GPU.
+//   srad1_kernel       (OpenDwarfs srad_cuda_1) per pixel: differences to the 4
+//                      neighbours (dN, dS, dW, dE) and the diffusion coefficient c
+//                      (instantaneous coefficient of variation, eq. 33), clamped to [0, 1]
+//   srad2_kernel       (OpenDwarfs srad_cuda_2) per pixel: divergence of c * gradient
+//                      (eq. 58), image update J += lambda/4 * divergence (eq. 61)
 // Neighbours outside the image are clamped to the edge (difference 0). Blocks of
 // 16 x 16 pixels as in the original; one thread per pixel, no LDS.
 //
@@ -66,7 +67,7 @@ static const int VERIFY_ROWS = 256, VERIFY_COLS = 256, VERIFY_STEPS = 10;
 // One block: sum and sum of squares over the region (double accumulation, fixed
 // order per thread and a fixed tree), q0^2 = var / mean^2 written to *q0sqr
 template <typename T>
-__global__ void roi_kernel(const T* __restrict__ J, int cols, T* __restrict__ q0sqr) {
+__global__ void noise_stat_kernel(const T* __restrict__ J, int cols, T* __restrict__ q0sqr) {
     __shared__ double s1[ROI_THREADS], s2[ROI_THREADS];
     double a = 0, b = 0;
     for (int k = threadIdx.x; k < ROI_ROWS * ROI_COLS; k += ROI_THREADS) {
@@ -163,7 +164,7 @@ static dim3 launch_grid(int rows, int cols) {
 template <typename T>
 static void step(const Image<T>& im, T lambda) {
     const dim3 g = launch_grid(im.rows, im.cols);
-    hipLaunchKernelGGL(roi_kernel<T>, dim3(1), dim3(ROI_THREADS), 0, 0, im.J, im.cols, im.q0sqr);
+    hipLaunchKernelGGL(noise_stat_kernel<T>, dim3(1), dim3(ROI_THREADS), 0, 0, im.J, im.cols, im.q0sqr);
     hipLaunchKernelGGL(srad1_kernel<T>, g, dim3(BX, BY), 0, 0, im.J, im.dN, im.dS, im.dW, im.dE, im.C,
                        im.rows, im.cols, im.q0sqr);
     hipLaunchKernelGGL(srad2_kernel<T>, g, dim3(BX, BY), 0, 0, im.J, im.dN, im.dS, im.dW, im.dE, im.C,

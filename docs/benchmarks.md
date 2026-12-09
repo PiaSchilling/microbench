@@ -26,6 +26,7 @@ benchmarks is described in `docs/benchmark_contract.md`.
 | [srad](#srad) | 3 | L1, L2, LLC, HBM, VALU | structured grids: speckle reducing anisotropic diffusion (application as in OpenDwarfs) |
 | [spmv](#spmv) | 3 | L1, L2, LLC, HBM | sparse linear algebra: CSR matrix-vector multiply, one thread per row (application as in OpenDwarfs) |
 | [lavamd](#lavamd) | 3 | VALU, LDS | n-body: particle interactions within neighbour boxes (Rodinia lavaMD) |
+| [bfs](#bfs) | 3 | L2, LLC, HBM | graph traversal: breadth-first search, level by level (application as in OpenDwarfs/Rodinia) |
 | [reuse](#reuse) | ref | L1, L2, LLC | reference only: rocprof-compute cache kernel, for comparison with read |
 | [shared_read_rocprof](#shared_read_rocprof) | ref | LDS | reference only: rocprof-compute LDS kernel, for comparison with shared_read |
 | [shared_read_rocprof_prefill](#shared_read_rocprof_prefill) | test | LDS | test only: LDS_bw after filling the LDS with a pattern |
@@ -978,18 +979,18 @@ time steps (diffusion), so the data values, and probably the power, change durin
 ## srad
 
 Level 3, Berkeley dwarf "Structured Grids". Added 2026-12-09 (0.1.0; 0.2.0 same day: input as in
-OpenDwarfs, validation tool). The suite takes one
+OpenDwarfs, validation tool; 0.2.1: region kernel renamed to `noise_stat_kernel`). The suite takes one
 application per dwarf as chosen by OpenDwarfs (Feng et al. 2012; OpenDwarfs 2025, Ropero et al.),
 which uses srad from Rodinia (Che et al. 2009) for this dwarf. Written from scratch after the
 algorithm (Yu and Acton 2002, equations 33, 58, 61); no code taken over (OpenDwarfs is OpenCL and
 LGPL; host code, timing and verification have to follow the suite contract anyway).
 
 **Kernel.** One time step = three launches:
-1. `roi_kernel` (one block): mean and variance of the region 0..127 x 0..127, q0^2 = var / mean^2.
+1. `noise_stat_kernel` (one block): mean and variance of the region 0..127 x 0..127, q0^2 = var / mean^2.
    OpenDwarfs copies the whole image to the host and back in every step for this.
-2. `srad1_kernel`: per pixel the differences to the 4 neighbours and the diffusion coefficient c
+2. `srad1_kernel` (OpenDwarfs `srad_cuda_1`): per pixel the differences to the 4 neighbours and the diffusion coefficient c
    (eq. 33, 5 divisions), clamped to [0, 1]; writes dN, dS, dW, dE, c.
-3. `srad2_kernel`: divergence (eq. 58) and image update J += lambda/4 * divergence (eq. 61).
+3. `srad2_kernel` (OpenDwarfs `srad_cuda_2`): divergence (eq. 58) and image update J += lambda/4 * divergence (eq. 61).
 
 Blocks of 16 x 16 pixels as in the original, one thread per pixel, no LDS; neighbours outside the
 image are clamped to the edge (as the original does at the block borders of the image). Input as
@@ -1180,6 +1181,80 @@ before the comparison: as in the verification above. No external files needed.
     hipcc -O3 -std=c++17 -ffp-contract=fast --offload-arch=gfx942 -fopenmp tools/lavamd_compare.cpp -o build/lavamd_compare
     build/lavamd_compare 10                                   # PASS / FAIL
 
-Result on GPU401: to be done. (Test of the tool before, CPU emulation of the GPU calls: all results
-bitwise equal; a kernel with factor 2.001 instead of 2 in the force fails in every force result.)
+Result on GPU401 (2026-12-09, boxes1d 10, 100 000 particles, 400 000 results): PASS. 224 483 results
+bitwise equal; largest difference 9.1e-13 (particle 15639, potential v = 1964.03258502337, about 2
+units in the last place of double); it uses 0.3 % of its tolerance, no result above it. (Test of
+the tool before: a kernel with factor 2.001 instead of 2 in the force fails in every force result.)
+
+**Results (2026-12-09, one repetition each, GPU401):**
+
+| Run | GFLOP/s | power | clock | VALU | VALU lanes | LDS | SALU | L1 | L2 | beyond L2 | HBM |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `lavamd_fp64` | 11 972 | 743 W | 1674 MHz | 104.0 % | 78.1 % | 52.9 % | 7.0 % | 1.0 % | 1.1 % | 1.1 % | 0.0 % |
+| `lavamd_fp32` | 16 960 | 729 W | 1934 MHz | 107.8 % | 78.1 % | 32.4 % | 3.8 % | 0.6 % | 0.7 % | 0.5 % | 0.0 % |
+
+- Compute-bound: all memory axes about 1 %, the VALU axis above 100 % (multi-cycle instructions,
+  here exp, as for `fma_int64` and the special functions of `read_compute`, H10).
+- `VALU lanes` 78.1 % = 100 / 128 exactly: 28 of the 128 threads per block have no particle. As
+  predicted; the first application where the lane metric shows idle lanes that the VALU axis hides.
+- LDS 53 % (fp64) / 32 % (fp32): the staged neighbour boxes are read by every thread for every
+  pair. Together with the VALU this is a mixture (VALU + LDS) that no Level 1 or 2 benchmark has
+  (presumably; to be checked in the coverage analysis).
+- Close to the power limit (743 / 729 W of 760 W); fp64 at 1674 MHz.
+
+## bfs
+
+Level 3, Berkeley dwarf "Graph Traversal". Added 2026-12-09 (0.1.0). Application as chosen by
+OpenDwarfs, which took it from Rodinia; algorithm of Harish and Narayanan (HiPC 2007, "Accelerating
+Large Graph Algorithms on the GPU using CUDA"). Written from scratch after the algorithm. BFS is
+also the core kernel of the Graph500 benchmark.
+
+**Algorithm.** Result: for every node its distance (number of edges) from the source node, -1 if
+unreachable. Level-synchronous: one iteration of the level loop handles the current frontier.
+- `bfs1_kernel`: every node in the frontier (`mask`) leaves it and marks its unvisited neighbours
+  (cost = own cost + 1, `updating_mask` = 1).
+- `bfs2_kernel`: every marked node joins the new frontier and becomes visited; a flag tells the
+  host that something changed.
+- The host reads the flag after every level (one small copy per level, as the original) and stops
+  when nothing changed. Two separate masks keep the current level and the next one apart (same
+  principle as the two grids of a Jacobi solver).
+
+One thread per node, 512 threads per block as in the original. Only threads of frontier nodes do
+work: divergence, and many short launches with little work. Two threads may mark the same node in
+one level; both write the same cost, so the result is unique. One iteration of the timed loop = one
+complete search (reset kernel + all levels). Graph stored as in the original: per node (starting,
+no_of_edges) into one edge list (the CSR format of `spmv` without values).
+
+**Graph.** Generated like Rodinia/OpenDwarfs `graphgen`: every node draws 2-4 edges to uniformly
+random nodes, each stored in both directions (about 6 entries per node; self-loops and duplicates
+possible, as in the original). Random numbers and the source node from the suite's fixed-seed hash
+instead of `rand()`/`time()`; no graph file (the original reads one).
+
+**Sizes** per memory level: `bfs_hbm` 2^25 nodes (~200 M edge entries, 1.3 GB), `bfs_llc` 2^22
+nodes (160 MB). Rodinia's largest standard input has 1 M nodes.
+
+**Contract values.** No floating point (`a_gflop` = 0). Bytes per search: per level the two flags of
+every node (2 B per node and level), per node its record and cost (12 B), per edge entry its target
+and the target's visited flag (5 B). Extra field `d_gteps`: traversed edge entries per second (the
+Graph500 measure).
+
+**Verification (every run).** All costs against a queue-based host BFS (a different algorithm than
+the level-synchronous one), exact.
+
+**Validation against Rodinia (once, independent).** `tools/bfs_compare.cpp` contains Rodinia's
+OpenMP traversal (the level loop of `openmp/bfs/bfs.cpp`, code lines unchanged, BSD-style Rodinia
+licence, notice kept). It runs it and the suite kernels on the same graph and compares the cost of
+every node exactly (integers, no tolerance). The graph can come from the original generator:
+
+    # graph from OpenDwarfs graphgen (writes to ../test/graph-traversal/bfs/graph<name>.txt)
+    cd OpenDwarfs2025 && mkdir -p test/graph-traversal/bfs gg && cd gg
+    g++ -O2 -std=c++17 ../graph-traversal/bfs/graphgen.cpp -o graphgen && ./graphgen 1000000 1M
+    # suite kernels vs. Rodinia's traversal (from the suite directory)
+    hipcc -O3 -std=c++17 --offload-arch=gfx942 -fopenmp tools/bfs_compare.cpp -o build/bfs_compare
+    build/bfs_compare --file <path>/test/graph-traversal/bfs/graph1M.txt      # PASS / FAIL
+    build/bfs_compare --nodes 1000000                                         # suite's own graph
+
+Result on GPU401: to be done. (Test of the tool before, CPU emulation of the GPU calls, graph of
+50 000 nodes from the original graphgen: all costs equal; a kernel that adds 1 to the cost for some
+nodes fails.)
 

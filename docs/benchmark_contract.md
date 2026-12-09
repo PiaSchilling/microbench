@@ -194,6 +194,7 @@ The wrapper checks the output of **every** run, in all modes. A violation makes 
 - The ROI (region of interest) is exactly the timed loop. It is marked in two clocks: `roi_*_mono_ns` (monotonic) is authoritative and is used by the wrapper to cut all monitoring data to this window (Section 13); `roi_*_unix` is for humans and for correlation with external logs.
 - Verification runs after the timed loop, outside the ROI.
 - Reproducibility: random values only with a fixed seed. Identical parameters must produce identical `a_` values.
+- Self-contained: a benchmark generates all its input data itself at startup (before the ROI), from its parameters and a fixed seed. It reads no data files and needs nothing but its own source and `src/common/bench.h` (decided 2026-12-09; reason for following Rodinia lavaMD instead of OpenDwarfs gem, which needs molecule files). Tools outside the suite (e.g. the validation tools in `tools/`) may read files.
 
 ---
 
