@@ -27,6 +27,7 @@ benchmarks is described in `docs/benchmark_contract.md`.
 | [spmv](#spmv) | 3 | L1, L2, LLC, HBM | sparse linear algebra: CSR matrix-vector multiply, one thread per row (application as in OpenDwarfs) |
 | [lavamd](#lavamd) | 3 | VALU, LDS | n-body: particle interactions within neighbour boxes (Rodinia lavaMD) |
 | [bfs](#bfs) | 3 | L2, LLC, HBM | graph traversal: breadth-first search, level by level (application as in OpenDwarfs/Rodinia) |
+| [fft](#fft) | 3 | L1, L2, LLC, HBM, LDS, VALU | spectral methods: many 512-point FFTs (OpenDwarfs fft, after the SHOC original) |
 | [reuse](#reuse) | ref | L1, L2, LLC | reference only: rocprof-compute cache kernel, for comparison with read |
 | [shared_read_rocprof](#shared_read_rocprof) | ref | LDS | reference only: rocprof-compute LDS kernel, for comparison with shared_read |
 | [shared_read_rocprof_prefill](#shared_read_rocprof_prefill) | test | LDS | test only: LDS_bw after filling the LDS with a pattern |
@@ -1254,7 +1255,84 @@ every node exactly (integers, no tolerance). The graph can come from the origina
     build/bfs_compare --file <path>/test/graph-traversal/bfs/graph1M.txt      # PASS / FAIL
     build/bfs_compare --nodes 1000000                                         # suite's own graph
 
-Result on GPU401: to be done. (Test of the tool before, CPU emulation of the GPU calls, graph of
-50 000 nodes from the original graphgen: all costs equal; a kernel that adds 1 to the cost for some
+Result on GPU401 (2026-12-09, graph from the original graphgen, 1 000 000 nodes, 5 999 728 edge
+entries, source 444920): PASS, all 1 000 000 costs equal; all nodes reached, depth 11, 12 GPU
+levels (the last finds nothing). (Test of the tool before: a kernel that adds 1 to the cost for some
 nodes fails.)
 
+**Results (2026-12-09, one repetition each, GPU401):**
+
+| Run | GTEPS | bytes/s (contract) | power | clock | VALU | VALU lanes | L1 | L2 | beyond L2 | HBM |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `bfs_hbm` | 17.4 | 203 GB/s | 567 W | 2076 MHz | 4.8 % | 40.4 % | 11.7 % | 20.2 % | 59.7 % | 21.9 % |
+| `bfs_llc` | 18.9 | 208 GB/s | 480 W | 2077 MHz | 4.7 % | 37.4 % | 11.7 % | 20.1 % | 51.8 % | 15.9 % |
+
+- `VALU lanes` 37-40 %: most lanes idle, because only threads of frontier nodes work (in the first
+  and last levels almost none). The divergence of the level-synchronous scheme, visible directly.
+- Full clock, well below the power limit (480-570 W): the GPU does little useful work per cycle.
+- Irregular accesses (neighbours at random positions): traffic beyond L2 52-60 % but useful
+  bytes only ~0.2 TB/s; the LLC run is hardly faster than the HBM run.
+- Time per search: ~11.5 ms (hbm, ~200 M edge entries) and ~1.3 ms (llc, ~25 M) for 12 levels,
+  i.e. ~0.1 ms per level in the small graph: launches and the host check per level presumably
+  weigh in there (not measured separately).
+
+
+
+## fft
+
+Level 3, Berkeley dwarf "Spectral Methods". Added 2026-12-10 (0.1.0). Application as chosen by
+OpenDwarfs (fft), which took it over from the SHOC suite (Danalis et al. 2010, level 1 "FFT"). Rule:
+the application is chosen as in OpenDwarfs, the implementation follows the original from which
+OpenDwarfs ported it (here SHOC). SHOC's kernel uses the algorithm of Volkov and Kazian ("Fitting
+FFT onto G80 Architecture", UC Berkeley 2008). Written from scratch after the algorithm.
+
+**Kernel.** Many independent forward FFTs of 512 complex points, X[k] = sum_n x[n] exp(-2 pi i n k / 512).
+One workgroup of 64 threads per FFT, every thread holds 8 values in registers. With
+n = a + 8b + 64j and k = k0 + 8k1 + 64k2 the FFT splits into three radix-8 passes:
+- pass 1: thread a + 8b loads x[t + 64j] (coalesced), 8-point DFT over j, twiddle factors;
+- exchange through LDS (barrier), pass 2: 8-point DFT over b, twiddle factors;
+- exchange through LDS (barrier), pass 3: 8-point DFT over a, coalesced store of X[t + 64 k2].
+
+The 8-point DFT is a radix-2 decimation in frequency in registers (3 of the 9 radix-2 stages), so
+there are 2 LDS exchanges instead of 8. Real and imaginary parts are exchanged in separate LDS
+arrays of 8 x 8 x 9 values as in SHOC. Differences to SHOC:
+- out of place (input buffer -> output buffer) instead of in place, so that repeated launches compute
+  the same thing; the traffic is the same (every value read once, written once);
+- own LDS index layout, free of bank conflicts for 4-byte values (SHOC: padding 66 and 72);
+- twiddle factors with `sincospi` of the exactly reduced angle (SHOC: `cos`/`sin`);
+- OpenDwarfs runs a single FFT per launch (too small for the GPU); SHOC runs many, as here.
+
+**Input.** Real and imaginary parts in [-1, 1) as in SHOC (there `rand()` without seed; here the
+suite's fixed-seed hash). fp32 and fp64 as in SHOC.
+
+**Sizes** per memory level: `fft_fp32_hbm` 262 144 FFTs (input and output 1 GiB each),
+`fft_fp32_llc` 12 288 FFTs (96 MiB together), `fft_fp64_hbm` 262 144 FFTs (4 GiB). SHOC's sizes:
+1, 8, 96 and 256 MB.
+
+**Contract values.** FLOP: the usual count 5 n log2(n) per FFT (as SHOC). Bytes: every value read once
+and written once. AI = 2.8 (fp32), 1.4 (fp64). Expected `[H]`: memory-bound from HBM.
+
+**Verification (every run).** 64 FFTs spread over the buffer against the direct DFT in long double
+(80-bit on x86) of the same rounded input. Tolerance per FFT, normwise, fixed before the
+comparison: error bound of the Cooley-Tukey FFT (Higham, Accuracy and Stability of Numerical
+Algorithms, 2nd ed., Theorem 24.2): log2(n) eta / (1 - log2(n) eta), eta = mu + gamma_4 (sqrt2 + mu),
+twiddle error mu = 4u. n = 512: 5.2e-6 (fp32), 9.7e-15 (fp64). Extra field `e_verify_rel_error`: the
+largest relative error found.
+
+**Validation against SHOC (once, independent).** `tools/fft_compare.cpp` runs the suite kernel (HIP)
+and SHOC's `fft1D_512` (OpenCL; SHOC's kernel file read unchanged from a SHOC checkout, build
+options and launch as in SHOC) on the same input. Tolerance fixed before the comparison:
+(1) every FFT: suite vs. SHOC within 2 tol (both lie within tol of the exact result); (2) 64 FFTs:
+suite and SHOC each within tol of the long double DFT. SHOC's own `--dump-sp` option is not used:
+it prints only 6 significant digits, too few for this tolerance. (SHOC's own check runs forward and
+inverse on two identical halves of the buffer and compares the halves: a consistency check, not a
+comparison with the exact result.)
+
+    git clone -b master-2025 https://github.com/vetter/shoc.git
+    hipcc -O3 -std=c++17 --offload-arch=gfx942 tools/fft_compare.cpp -lOpenCL -o build/fft_compare
+    build/fft_compare --shoc-kernel shoc/src/opencl/level1/fft/fft.cl --precision fp32   # PASS / FAIL
+    build/fft_compare --shoc-kernel shoc/src/opencl/level1/fft/fft.cl --precision fp64
+
+Result: open.
+
+**Results:** open.
