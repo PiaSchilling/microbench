@@ -32,6 +32,7 @@ benchmarks is described in `docs/benchmark_contract.md`.
 | [shared_read_rocprof](#shared_read_rocprof) | ref | LDS | reference only: rocprof-compute LDS kernel, for comparison with shared_read |
 | [shared_read_rocprof_prefill](#shared_read_rocprof_prefill) | test | LDS | test only: LDS_bw after filling the LDS with a pattern |
 | [stencil](#stencil) | experiment | L1, L2, LLC, HBM | Jacobi stencil (structured grids), replaced in the suite by srad |
+| [cfd](#cfd) | experiment | L1, L2, LLC, HBM, VALU | unstructured grids: finite volume Euler solver (OpenDwarfs cfd, after Rodinia); moved out of the suite |
 
 Level 2 parameters on Level 1 benchmarks: `--blocks` (parallelism) and `--values` (data values),
 see the two sections below. Reference and test kernels are in `src/experimental/` (run config
@@ -1333,6 +1334,113 @@ comparison with the exact result.)
     build/fft_compare --shoc-kernel shoc/src/opencl/level1/fft/fft.cl --precision fp32   # PASS / FAIL
     build/fft_compare --shoc-kernel shoc/src/opencl/level1/fft/fft.cl --precision fp64
 
-Result: open.
+Result on GPU401 (2026-12-10, 2048 FFTs, 1 048 576 values, SHOC master-2025): PASS in both precisions.
+- fp32: 9.4 % of the values bitwise equal; largest difference suite vs. SHOC 1.42e-7 (FFT 1424),
+  1.4 % of the allowed 2 tol; against the long double DFT: suite 1.09e-7, SHOC 1.35e-7 (tol 5.18e-6).
+- fp64: 6.8 % bitwise equal; largest difference 3.0e-16 (FFT 1247), 1.6 % of 2 tol; against the long
+  double DFT: suite 1.99e-16, SHOC 2.80e-16 (tol 9.65e-15).
+Both implementations lie about 40-50 times below the bound; the suite kernel is slightly more
+accurate than SHOC (presumably the exactly reduced twiddle angles, `[H]`). (Test of the
+verification before, CPU emulation: a wrong twiddle factor gives relative error 0.012 and fails.)
+
+**Results (2026-12-10, one repetition each, GPU401):**
+
+| Run | GFLOP/s | bytes/s (contract) | power | clock | VALU | VALU lanes | LDS | L1 | L2 | beyond L2 | HBM |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `fft_fp32_hbm` | 9 429 | 3.35 TB/s | 757 W | 1233 MHz | 93.3 % | 100 % | 14.3 % | 28.6 % | 25.5 % | 66.7 % | 62.5 % |
+| `fft_fp32_llc` | 8 251 | 2.93 TB/s | 758 W | 1781 MHz | 64.2 % | 100 % | 9.9 % | 19.7 % | 17.7 % | 60.7 % | 22.7 % |
+| `fft_fp64_hbm` | 4 845 | 3.45 TB/s | 757 W | 1358 MHz | 59.6 % | 100 % | 15.6 % | 15.6 % | 27.8 % | 66.7 % | 64.3 % |
+
+- All three runs at the power limit (757-758 W of 760 W), clock reduced to 1233-1781 MHz: the first
+  Level 3 application that is limited by power together with high memory traffic.
+- Prediction "memory-bound from HBM" only partly right: HBM 62-64 % and 3.4 TB/s useful, but the
+  VALU is busy at the same time (fp32: 93 % at 1233 MHz). Memory and VALU load together drive the
+  power to the limit, the limit lowers the clock.
+- `VALU lanes` 100 %: 64 threads per FFT, no divergence (as expected). LDS 10-16 %: the two
+  exchanges are not the bottleneck (as predicted).
+- `fft_fp32_llc` slower than `fft_fp32_hbm` (2.93 vs. 3.35 TB/s) although its data come from the
+  Infinity Cache (HBM 22.7 %). One launch moves only 96 MiB (~34 us); launch overhead presumably
+  weighs in `[H]`, not measured.
+
+## cfd
+
+**Experiment, not part of the suite** (decided 2026-12-10): built and checked on the CPU, then moved
+to `src/experimental/` and `config/runs_experimental.cfg`; the solver is too complex to be explained
+within the thesis. The Unstructured Grids dwarf is therefore not covered by the suite (limitation).
+
+Berkeley dwarf "Unstructured Grids". Added 2026-12-10 (0.1.0). Application as chosen by
+OpenDwarfs (cfd), ported there from Rodinia; original: the finite volume solver for the 3D Euler
+equations of compressible flow by Corrigan et al. (AIAA 2009-4001), Rodinia CUDA version
+`euler3d.cu`. Written from scratch after the algorithm. (Rodinia also lists backprop under
+Unstructured Grids; its access pattern is a dense matrix-vector product, so it is not used here.)
+
+**Kernel.** State per cell: density, momentum x/y/z, energy, stored as structure of arrays as in
+Rodinia. Per cell 4 faces: neighbour index (or -1 wall, -2 far field) and face normal (into the cell,
+length = face area). One iteration as in Rodinia: device copy of the state, `step_factor`
+(0.5 / (sqrt(volume) (|v| + c))), then 3 Runge-Kutta stages of `flux` (own flux contribution; per
+face the neighbour's state through the index list, artificial viscosity, mean of both flux
+contributions times the normal; wall: pressure times normal; far field: free-stream values) and
+`time_step`. One thread per cell, 192 threads per block. Constants as in Rodinia (gamma 1.4, Mach
+1.2, smoothing 0.2). Differences: bounds check instead of padding the cell count; free-stream values
+as kernel argument instead of `__constant__` memory.
+
+**Mesh.** Rodinia reads a mesh file (`fvcorr.domn.097K` / `193K`, around a wing); the suite generates
+its mesh: cubes^3 cubes of edge 1/4, each split into 6 tetrahedra (Freudenthal subdivision,
+conforming), small obstacles (3^3 cubes) on a lattice of spacing 12 cubes so that the flow is
+disturbed everywhere, far field on the outside. Checked when generated (tests): every neighbour
+relation is mutual with opposite normals, the normals of every cell sum to zero.
+`--order ordered` numbers the cells as generated (cube by cube: neighbours mostly close in memory),
+`--order random` renumbers them randomly (fixed seed). Same mesh and same physics, only the memory
+layout differs: the numbering is a lever inside the application.
+
+**Window.** The state starts uniform at the free stream as in Rodinia. On the generated mesh the
+scheme becomes unstable after about 450-700 iterations (inf/NaN); Rodinia's own CPU code on the same
+mesh blows up at the same point (checked with `tools/cfd_compare.cpp`), so this is a property of the
+scheme on this mesh, not of the port. The benchmark therefore repeats a fixed window: setup runs 100
+iterations from the uniform start (about 70 % of the cells then differ from the free stream) and
+saves the state; the timed loop restores it every 100 iterations (one device copy, not counted).
+Every run computes iterations 100-200 of the flow.
+
+**Sizes.** `cfd_fp32_hbm_ordered` / `_random`: 110^3 cubes, 7.9 M cells, 1.2 GB; `cfd_fp32_llc_ordered`:
+46^3 cubes, 0.58 M cells, ~85 MiB; `cfd_fp64_hbm_ordered`: 2.2 GB. Rodinia's meshes (97 K / 193 K cells)
+would fit the Infinity Cache.
+
+**Contract values.** FLOP counted per operation in the kernels (division and square root as 1): about
+1400 per cell and iteration for an interior cell (exact count per mesh in `flop_per_iteration`).
+Bytes per cell and iteration: every array element once, the neighbours' states not counted (ideal
+reuse): 131 values and 12 indices (572 B in fp32). AI ~ 2.4 (fp32).
+
+**Verification (every run).** One flux evaluation of the final state, 64 cells spread over the mesh
+plus 16 at walls and 16 at the far field, against a host reference in long double; no inf/NaN in the
+state. Tolerance per value, fixed before the comparison: gamma_n sum|terms| (recursive summation,
+Higham sec. 4.2) plus 32 u per term. The 32 u are an estimate per term (about 20 rounded operations;
+the pressure p = 0.4 (E - rho |v|^2 / 2) loses about a factor 1.4 to cancellation at Mach 1.2), not a
+derived bound. Test before (CPU emulation): a factor 1.0001 in one viscosity term fails.
+
+**Validation against Rodinia (once, independent).** `tools/cfd_compare.cpp` contains Rodinia's CPU
+solver (`openmp/cfd/euler3d_cpu.cpp`: lines 17-368 unchanged, the far-field setup and mesh reading
+of `main()` unchanged in a function; Rodinia 3.1 via github.com/yuhc/gpu-rodinia, commit 9c10d3e;
+copyright notice kept). Procedure, tolerances fixed before the comparison:
+0. the suite's mesh is written in Rodinia's file format and read with Rodinia's code; it must be
+   identical (format check);
+1. both run 100 iterations from the uniform start; the difference is reported only (rounding
+   differences grow over the nonlinear iterations, no bound derived);
+2. from Rodinia's state after 100 iterations each kernel once in both, same input: flux within 2 tol
+   of each other and each within tol of the long double reference; step factor within 32 u
+   (relative); time step within 2 x 3 u (|old| + |factor flux|).
+
+Only fp32 (Rodinia's double CPU version stores the state in another layout); fp64 shares the
+template code and is checked by the verification of every run.
+
+    hipcc -O3 -std=c++17 --offload-arch=gfx942 tools/cfd_compare.cpp -o build/cfd_compare
+    build/cfd_compare --cubes 24 --order ordered      # PASS / FAIL
+    build/cfd_compare --cubes 24 --order random
+    build/cfd_compare --mesh <rodinia>/data/cfd/fvcorr.domn.097K   # optional: Rodinia's own mesh
+
+Test of the tool before (CPU emulation, HIP kernels on the CPU): PASS on 24^3 cubes (89.7 % of the
+flux values bitwise equal, 2.0 % of 2 tol); a factor 1.0001 in one viscosity term fails (249 values).
+Rodinia's own mesh: not available (only in the Rodinia data package, not in the GitHub mirror); open.
+
+Result on GPU401: open.
 
 **Results:** open.
